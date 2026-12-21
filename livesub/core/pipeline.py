@@ -90,6 +90,10 @@ class _Segmenter(threading.Thread):
     `vad_silence_ms` 时就会切句。被切下的语音段先暂存进“合并等待窗口”，
     若窗口内又能检测到语音，就把它和后续语音拼回同一段（同一个 seg_id）；
     窗口到期仍无后续语音，才把该段作为 final 发出。
+
+    长句收尾（long_segment_grace_s > 0）：一句话连续说到该时长后，改用更短的
+    `long_segment_silence_ms`（默认 300ms）判定句末——在接下来的自然短停顿处收尾，
+    不必等到 max_segment_s 被硬切（硬切会截断单词/句子）。
     """
 
     def __init__(self, pipeline: "Pipeline", frame_q: "queue.Queue[tuple[str, np.ndarray]]") -> None:
@@ -121,9 +125,11 @@ class _Segmenter(threading.Thread):
             # 每次迭代都重新取值：运行中调滑块可立即生效
             settings = self.p.settings
             silence_frames = max(1, int(settings.get("vad_silence_ms", 600)) // 30)
-            max_frames = int(settings.get("max_segment_s", 20.0) * 1000 / 30)
+            max_frames = int(settings.get("max_segment_s", 25.0) * 1000 / 30)
             merge_ms = max(0, int(settings.get("merge_gap_ms", 0)))
             partial_interval = settings.get("partial_interval_ms", 900) / 1000.0
+            grace_after_frames = int(float(settings.get("long_segment_grace_s", 12.0) or 0) * 1000 / 30)
+            grace_silence_frames = max(1, int(settings.get("long_segment_silence_ms", 300) or 300) // 30)
             try:
                 source, frame = self.frame_q.get(timeout=0.05)
             except queue.Empty:
@@ -191,7 +197,11 @@ class _Segmenter(threading.Thread):
                 continue
 
             # 静音足够长：句子结束 → 进入合并窗口（或直接 final）
-            if st.silence_run >= silence_frames:
+            # 长句（已连续超过 long_segment_grace_s）改用更短的静音阈值，在自然短停顿处收尾
+            need_silence = silence_frames
+            if grace_after_frames > 0 and total_frames >= grace_after_frames:
+                need_silence = min(silence_frames, grace_silence_frames)
+            if st.silence_run >= need_silence:
                 self._end_utterance(st, source, now, merge_ms)
                 self._tick_held(now, merge_ms)
                 continue

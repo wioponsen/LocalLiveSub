@@ -153,6 +153,19 @@ def main() -> int:
     app.processEvents()
     assert o._partial_label.text() == "hello there"
     assert o._partial_tr_label.text() == "你好" and o._partial_tr_label.isVisible()
+    # 候选译文与上一句译文同字号，且加粗 + 投影更醒目
+    o.push_final(SubtitleSegment(text="previous", translation="上一句", language="en",
+                                 source="system", is_final=True, seg_id=98, extra={"utt_id": 6}))
+    app.processEvents()
+    prev_tr = next(l for _, l in o._lined if l.text() == "上一句")
+    o.push_partial(SubtitleSegment(text="hello there", translation="你好", language="en",
+                                   source="system", is_final=False, extra={"utt_id": 7}))
+    app.processEvents()
+    assert o._partial_tr_label.font().pixelSize() == prev_tr.font().pixelSize(), (
+        o._partial_tr_label.font().pixelSize(), prev_tr.font().pixelSize())
+    assert o._partial_tr_label.font().bold(), "candidate translation should be bold"
+    assert o._partial_tr_label.graphicsEffect() is not None, "candidate translation should have shadow"
+    assert o._partial_label.graphicsEffect() is not None, "candidate source should have shadow"
     # 新句子清掉上一句译文候选
     o.push_partial(SubtitleSegment(text="next line", translation="", language="en",
                                    source="system", is_final=False, extra={"utt_id": 8}))

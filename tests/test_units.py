@@ -772,6 +772,75 @@ def test_translation_engine_opus():
     print("translation_engine_opus: PASS")
 
 
+def test_segmenter_long_segment_grace_cut():
+    """长句收尾：连续说话超过 long_segment_grace_s 后，用更短的静音阈值在自然短停顿处收尾，
+    而不是等到 max_segment_s 硬切。"""
+    import queue
+    import threading
+    import time
+
+    from livesub import config as cfg
+    from livesub.core.pipeline import _Segmenter
+
+    class _FakePipe:
+        def __init__(self, settings):
+            self.settings = settings
+            self.jobs = []
+            self.lock = threading.Lock()
+
+        def _enqueue_asr(self, kind, utt_id, source, t_start, t_end, audio, is_final):
+            with self.lock:
+                self.jobs.append((kind, utt_id, source, t_start, t_end, audio, is_final))
+
+    class _ScriptedVad:
+        """帧 0..399 语音（12s），帧 400..411 静音（0.36s），之后语音。"""
+        def __init__(self):
+            self.n = 0
+
+        def is_speech(self, frame):
+            k = self.n
+            self.n += 1
+            return not (400 <= k < 412)
+
+    def run_case(grace_s):
+        settings = dict(cfg.DEFAULT_SETTINGS)
+        settings.update({
+            "vad_silence_ms": 600,
+            "max_segment_s": 25.0,
+            "merge_gap_ms": 0,
+            "long_segment_grace_s": grace_s,
+            "long_segment_silence_ms": 300,
+            "partial_interval_ms": 900,
+        })
+        frame_q = queue.Queue()
+        pipe = _FakePipe(settings)
+        seg = _Segmenter(pipe, frame_q)
+        seg._state("system").vad = _ScriptedVad()
+        frame = np.zeros(480, dtype=np.float32)
+        seg.start()
+        try:
+            for _ in range(400 + 12 + 20):
+                frame_q.put(("system", frame))
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not [j for j in pipe.jobs if j[0] == "final"]:
+                time.sleep(0.02)
+        finally:
+            seg.stop()
+            seg.join(timeout=2)
+        return [j for j in pipe.jobs if j[0] == "final"]
+
+    # 默认 long_segment_grace_s=12：12s 后的 0.36s 短停顿处收尾（≈12.3s），不等到 25s 硬切
+    finals = run_case(12.0)
+    assert finals, "expected a final at the short pause after 12s"
+    dur = finals[0][5].size / 16000.0
+    assert 11.8 <= dur <= 14.0, f"unexpected final audio duration {dur}"
+    # 关闭长句收尾（grace=0）：0.36s 不够断句静音 600ms，不应在此处收尾
+    # （队列处理完后 _expire_idle 会收尾，但音频长度应包含静音之后又说出的语音 > 12.8s）
+    finals2 = run_case(0.0)
+    assert all(j[5].size / 16000.0 > 12.8 for j in finals2), [
+        j[5].size / 16000.0 for j in finals2]
+    print("segmenter_long_segment_grace_cut: PASS")
+
 if __name__ == "__main__":
     test_downmix()
     test_split_long_text()
@@ -788,6 +857,7 @@ if __name__ == "__main__":
     test_slider_spin_sync_and_partial_interval()
     test_translate_optimization()
     test_translation_engine_opus()
+    test_segmenter_long_segment_grace_cut()
     test_ensure_stdio_none()
     test_frozen_paths()
     print("test_units: PASS")

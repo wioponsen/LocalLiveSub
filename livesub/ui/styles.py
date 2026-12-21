@@ -109,6 +109,7 @@ OVERLAY_QSS = """
 QWidget#overlayRoot { background: transparent; }
 QLabel#ovSource { color: #A9BAC4; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }
 QLabel#ovTranslation { color: #FFFFFF; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-weight: 600; }
-QLabel#ovPartial { color: #D8E6EC; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-style: italic; }
+QLabel#ovPartial { color: #D8E6EC; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-style: italic; font-weight: 700; }
+QLabel#ovPartialTr { color: #FFFFFF; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; font-weight: 700; }
 QLabel#ovHint { color: #7F94A0; font-size: 11px; }
 """

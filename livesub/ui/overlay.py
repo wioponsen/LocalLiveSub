@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt, QPoint, Signal
 from PySide6.QtGui import QColor, QGuiApplication
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton, QSizeGrip,
+    QGraphicsDropShadowEffect,
 )
 
 from .styles import OVERLAY_QSS, OVERLAY_TEXT_COLORS
@@ -76,6 +77,13 @@ class OverlayBar(QWidget):
         self._partial_tr_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self._partial_tr_label.setWordWrap(True)
         self._partial_tr_label.hide()
+        # 候选（半句）行加投影：在任意字幕颜色/透明背景下都更醒目
+        for _lbl in (self._partial_label, self._partial_tr_label):
+            _shadow = QGraphicsDropShadowEffect(_lbl)
+            _shadow.setBlurRadius(6.0)
+            _shadow.setOffset(0.0, 2.0)
+            _shadow.setColor(QColor(0, 0, 0, 210))
+            _lbl.setGraphicsEffect(_shadow)
 
         self._panel_layout.addWidget(self._status_hint)
         self._rebuild_lines()
@@ -229,8 +237,13 @@ class OverlayBar(QWidget):
         )
         self.setStyleSheet(OVERLAY_QSS + f"""
             QLabel#ovTranslation {{ font-size: {size}px; color: {tr_rgba}; }}
-            QLabel#ovPartialTr {{ font-size: {max(14, int(size * 0.74))}px; color: {tr_rgba}; }}
+            QLabel#ovPartialTr {{ font-size: {size}px; font-weight: 700; color: {tr_rgba}; }}
         """)
+        # 候选译文行：与上一句译文同字号，加粗更醒目
+        _f = self._partial_tr_label.font()
+        _f.setPixelSize(size)
+        _f.setBold(True)
+        self._partial_tr_label.setFont(_f)
         # 原文/半句按语言自适应字号：中文等 CJK 用原比例，英文/拉丁文字 x-height 小适当放大
         self._style_src_label(self._partial_label, self._partial_lang, src_rgba, is_partial=True)
         self._sync_toolbar()
@@ -260,6 +273,7 @@ class OverlayBar(QWidget):
         # 但为了按文字不透明度上色，颜色写在 setStyleSheet 并保留 family/font-weight。
         f = lbl.font()
         f.setPixelSize(int(fs))
+        f.setBold(bool(is_partial))   # 候选原文加粗，更醒目
         lbl.setFont(f)
         lbl.setStyleSheet(f"color: {src_rgba};")
 

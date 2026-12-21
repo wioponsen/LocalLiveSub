@@ -384,7 +384,9 @@ DEFAULT_SETTINGS: dict = {
     "vad_silence_ms": 600,           # VAD 静音容忍：连续静音超过它判为“句子结束”
     "merge_gap_ms": 0,               # 句子合并窗口：句末停顿在它之内又说话就并成同一句（0=不合并）
     "partial_interval_ms": 900,      # 部分结果刷新间隔
-    "max_segment_s": 20.0,           # 最长单句（超过则强制切句）
+    "max_segment_s": 25.0,           # 最长单句（超过则强制切句）
+    "long_segment_grace_s": 12.0,    # 长句收尾：说话超过该时长后改用更短的静音阈值（0=关闭）
+    "long_segment_silence_ms": 300,  # 长句收尾静音阈值：长句在自然短停顿处收尾，替代到 max_segment_s 硬切
     "device": "auto",                # auto | cuda | cpu
     "beam_size": 3,                  # 最终结果 beam
     "overlay_font_size": 26,
@@ -565,6 +567,12 @@ def load_settings() -> dict:
                     legacy = str(stored.get("audio_source") or "system")
                     settings["audio_system_enabled"] = legacy in ("system", "both")
                     settings["audio_mic_enabled"] = legacy in ("mic", "both")
+                # 旧版默认最长单句 20s（只有硬切）；升级到新默认 25s + 长句收尾。
+                # 只有用户没主动改过（仍是旧默认 20.0）且还没有新键时才迁移，保留自定义值。
+                if (float(stored.get("max_segment_s", 20.0) or 20.0) == 20.0
+                        and "long_segment_grace_s" not in stored
+                        and "long_segment_silence_ms" not in stored):
+                    settings["max_segment_s"] = 25.0
     except Exception:
         pass
     return settings
