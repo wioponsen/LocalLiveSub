@@ -565,7 +565,8 @@ def test_start_waits_for_all_models() -> None:
         col = _Col()
         p = Pipeline(settings, store, col)
         p._whisper.load = lambda *a, **k: None
-        p._translator = trans
+        # start() 会按设置重新实例化翻译器，这里让工厂保留测试注入的假翻译器
+        p._new_translator = lambda: trans
         p._sources.start = lambda *a, **k: p._sources.sources.update({"system": _Src()})
         p._sources.live_sources = lambda: ["system"]
         p._sources.errors = lambda: []

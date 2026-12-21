@@ -737,6 +737,15 @@ class MainWindow(QMainWindow):
         for name in config.TARGET_LANGUAGES:
             self.tgt_combo.addItem(name)
         grid.addWidget(self.tgt_combo, 1, 1)
+
+        grid.addWidget(QLabel("翻译引擎"), 2, 0)
+        self.engine_combo = QComboBox()
+        for key, label in config.TRANSLATION_ENGINES.items():
+            self.engine_combo.addItem(label, key)
+        self.engine_combo.setToolTip(
+            "翻译后端：NLLB-200 支持多语种；OPUS-MT 仅中英互译（模型小、CPU 更快）"
+        )
+        grid.addWidget(self.engine_combo, 2, 1)
         lay.addLayout(grid)
         return card
 
@@ -1153,6 +1162,7 @@ class MainWindow(QMainWindow):
         self.device_combo.currentIndexChanged.connect(self._save_ui_settings)
         self.src_combo.currentIndexChanged.connect(self._save_ui_settings)
         self.tgt_combo.currentIndexChanged.connect(self._save_ui_settings)
+        self.engine_combo.currentIndexChanged.connect(self._save_ui_settings)
         self.silence_ctrl.valueChanged.connect(self._save_ui_settings)
         self.merge_ctrl.valueChanged.connect(self._save_ui_settings)
         self.partial_ctrl.valueChanged.connect(self._save_ui_settings)
@@ -1167,7 +1177,7 @@ class MainWindow(QMainWindow):
     def _apply_settings_to_ui(self) -> None:
         s = self.ctl.settings
         widgets = [self.system_switch, self.mic_switch, self.system_combo, self.mic_combo, self.model_combo, self.device_combo,
-                   self.src_combo, self.tgt_combo, self.silence_ctrl, self.merge_ctrl, self.partial_ctrl,
+                   self.src_combo, self.tgt_combo, self.engine_combo, self.silence_ctrl, self.merge_ctrl, self.partial_ctrl,
                    self.font_ctrl, self.opacity_ctrl, self.text_opacity_ctrl, self.lock_overlay_cb, self.show_source_cb,
                    self.asr_cb, self.translate_cb]
         for w in widgets:
@@ -1188,6 +1198,8 @@ class MainWindow(QMainWindow):
             self.src_combo.setCurrentIndex(max(0, idx))
             idx = self.tgt_combo.findText(s.get("target_lang", "中文（简体）"))
             self.tgt_combo.setCurrentIndex(max(0, idx))
+            idx = self.engine_combo.findData(str(s.get("translation_engine", "nllb") or "nllb").lower())
+            self.engine_combo.setCurrentIndex(max(0, idx))
             self.silence_ctrl.setValue(int(s.get("vad_silence_ms", 600)))
             self.merge_ctrl.setValue(int(s.get("merge_gap_ms", 0)))
             self.partial_ctrl.setValue(int(s.get("partial_interval_ms", 900)))
@@ -1218,6 +1230,7 @@ class MainWindow(QMainWindow):
             "device": self.device_combo.currentData(),
             "source_lang": self.src_combo.currentText(),
             "target_lang": self.tgt_combo.currentText(),
+            "translation_engine": self.engine_combo.currentData() or "nllb",
             "vad_silence_ms": self.silence_ctrl.value(),
             "merge_gap_ms": self.merge_ctrl.value(),
             "partial_interval_ms": self.partial_ctrl.value(),
@@ -1340,11 +1353,15 @@ class MainWindow(QMainWindow):
 
     def _apply_run_lock(self, running: bool) -> None:
         """运行中锁定「下次启动才生效」的设置项（识别模型/运行设备）；音频开关/设备可热切换。"""
-        for w in (self.model_combo, self.device_combo):
+        for w in (self.model_combo, self.device_combo, self.engine_combo):
             w.setEnabled(not running)
             w.setToolTip(
                 "运行中无法修改，停止后可调整（重启后生效）" if running else ""
             )
+        if hasattr(self, "translate_cb"):
+            self.engine_combo.setEnabled(bool(self.translate_cb.isChecked()) and not running)
+        if not running:
+            self.engine_combo.setToolTip("翻译后端：NLLB-200 支持多语种；OPUS-MT 仅中英互译（模型小、CPU 更快）")
         self.system_switch.setEnabled(True)
         self.mic_switch.setEnabled(True)
         self.system_combo.setToolTip("运行中切换立即生效（只替换采集源，不重启识别）")
@@ -1354,6 +1371,8 @@ class MainWindow(QMainWindow):
     def _on_translate_cb_toggled(self, checked: bool) -> None:
         if hasattr(self, "tgt_combo"):
             self.tgt_combo.setEnabled(bool(checked))
+        if hasattr(self, "engine_combo"):
+            self.engine_combo.setEnabled(bool(checked) and not self.ctl.running)
         self._save_ui_settings()
 
     # ------------------------------------------------------------ about

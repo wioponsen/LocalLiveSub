@@ -291,6 +291,17 @@ WHISPER_MODELS = {
     "small": "Systran/faster-whisper-small",
 }
 NLLB_REPO = "JustFrederik/nllb-200-distilled-600M-ct2-int8"
+# 翻译后端：nllb = NLLB-200 多语种；opus = OPUS-MT 中英快速模式（仅 en<->zh）
+TRANSLATION_ENGINES = {
+    "nllb": "NLLB-200（多语种）",
+    "opus": "OPUS-MT（中英快速）",
+}
+OPUS_MT_REPOS = {
+    ("en", "zh"): "Zoowr/opus-mt-en-zh-ct2-int8",
+    ("zh", "en"): "jiangzhuo9357/opus-mt-zh-en-ct2",
+}
+# 兼容别名（默认用 en->zh 仓库）
+OPUS_MT_REPO = OPUS_MT_REPOS[("en", "zh")]
 
 # ---------------------------------------------------------------------------
 # 语言
@@ -366,6 +377,7 @@ DEFAULT_SETTINGS: dict = {
     "system_device": None,           # 系统音源设备（loopback 输出设备名；None=跟随系统默认输出）
     "mic_device": None,              # 麦克风设备名（None=系统默认输入）
     "translation_enabled": True,     # 实时翻译开关（关闭后仅显示识别原文；运行中可切换）
+    "translation_engine": "nllb",    # 翻译后端：nllb（NLLB-200 多语种）| opus（OPUS-MT 中英快速）
     "whisper_model": "large-v3-turbo",
     "source_lang": "自动检测",
     "target_lang": "中文（简体）",
@@ -511,7 +523,7 @@ def download_endpoints() -> list[str]:
 
 # ---- 软件元信息（关于页面 / 版本号）--------------------------------------
 APP_VERSION = _pkg_version
-APP_DESCRIPTION = "LocalLiveSub — 本地 AI 实时字幕 / 实时翻译桌面应用：音频采集 → VAD 断句 → Whisper 语音识别 → NLLB 翻译 → 悬浮字幕条 / 字幕记录导出，全程离线。"
+APP_DESCRIPTION = "LocalLiveSub — 本地 AI 实时字幕 / 实时翻译桌面应用：音频采集 → VAD 断句 → Whisper 语音识别 → NLLB / OPUS-MT 翻译 → 悬浮字幕条 / 字幕记录导出，全程离线。"
 AUTHOR_NAME = "wioponsen"
 AUTHOR_EMAIL = "wioponsen@gmail.com"
 AUTHOR_HOMEPAGE = "https://github.com/wioponsen/LocalLiveSub"
@@ -520,12 +532,13 @@ OPEN_SOURCE_CREDITS: list[tuple[str, str]] = [
     ("faster-whisper / CTranslate2", "语音识别与翻译推理引擎（MIT）"),
     ("OpenAI Whisper（large-v3-turbo 等模型）", "语音识别模型（MIT）"),
     ("NLLB-200（Meta AI）", "多语翻译模型（CC-BY-NC 4.0）"),
+    ("OPUS-MT（Helsinki-NLP）", "中英快速翻译模型（Apache-2.0）"),
     ("Silero VAD", "语音活动检测（MIT）"),
     ("ONNX Runtime", "VAD 推理运行时（MIT）"),
     ("PySide6 / Qt for Python", "桌面界面（LGPL-3.0）"),
     ("PyAudioWPatch", "WASAPI loopback 系统声音采集（MIT）"),
     ("python-sounddevice", "麦克风采集（MIT）"),
-    ("SentencePiece", "NLLB 分词（Apache-2.0）"),
+    ("SentencePiece", "NLLB / OPUS-MT 分词（Apache-2.0）"),
     ("Hugging Face Hub", "模型下载（Apache-2.0）"),
     ("NumPy", "数值计算（BSD-3-Clause）"),
     ("SQLite", "字幕记录存储（Public Domain）"),

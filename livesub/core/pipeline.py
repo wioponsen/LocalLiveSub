@@ -20,6 +20,7 @@ from ..asr.whisper_engine import WhisperEngine
 from ..audio.capture import FRAME_SAMPLES, SAMPLE_RATE, AudioSources
 from ..audio.vad import SileroVad
 from ..translate.nllb import NllbTranslator
+from ..translate.opus_mt import OpusTranslator, opus_direction
 from ..storage.store import EXPORTERS
 from .download import DownloadCancelled
 from .models import SubtitleSegment
@@ -280,6 +281,7 @@ class Pipeline:
         self._segmenter: _Segmenter | None = None
         self._whisper = WhisperEngine()
         self._translator = NllbTranslator()
+        self._translator_engine_loaded: str | None = None
         self._running = False
         self._session_id = 0
         self._t0 = 0.0
@@ -321,6 +323,16 @@ class Pipeline:
         # 实时读取：运行中切换「实时翻译」开关立即生效
         return bool(self.settings.get("translation_enabled", True))
 
+    @property
+    def _translation_engine(self) -> str:
+        engine = str(self.settings.get("translation_engine", "nllb") or "nllb").lower()
+        return engine if engine in config.TRANSLATION_ENGINES else "nllb"
+
+    def _new_translator(self):
+        if self._translation_engine == "opus":
+            return OpusTranslator()
+        return NllbTranslator()
+
     def _translator_needed(self) -> bool:
         """是否需要加载翻译模型：开启翻译，且不是「指定源语言 == 目标语言」（同语种无需模型）。"""
         if not self._translation_enabled:
@@ -331,6 +343,13 @@ class Pipeline:
         )[0]
         if src_override and config.WHISPER_TO_NLLB.get(src_override, "eng_Latn") == tgt_code:
             return False
+        if self._translation_engine == "opus":
+            if tgt_code not in ("zho_Hans", "zho_Hant", "eng_Latn"):
+                return False
+            if src_override:
+                src_code = config.WHISPER_TO_NLLB.get(src_override, "eng_Latn")
+                if opus_direction(src_code, tgt_code) is None:
+                    return False
         return True
 
     def _ensure_translator_started(self) -> None:
@@ -358,6 +377,8 @@ class Pipeline:
         self._workers = []
         self._translator_started = False
         self._translator_failed = False
+        self._translator = self._new_translator()
+        self._translator_engine_loaded = self._translation_engine
         with self._tr_cv:
             self._tr_finals.clear()
             self._tr_partials.clear()
@@ -425,6 +446,8 @@ class Pipeline:
             self._progress(f"语音识别就绪（{self._whisper.device}）")
 
             # 翻译模型：开启翻译时也需要在「开始」完成前就绪（不能先进入运行态再下载第二个模型）
+            if self._translation_enabled and self._translation_engine == "opus" and not self._translator_needed():
+                self._warn("OPUS-MT 仅支持中英互译，当前语言组合不适用：将跳过翻译并显示原文")
             if self._need_translator and self._translation_enabled:
                 self._ensure_translator_started()
                 self._progress("正在等待翻译模型就绪…")
@@ -519,12 +542,33 @@ class Pipeline:
             return
         try:
             device = self.settings.get("device", "auto")
-            tracker = self._new_tracker("nllb-200-distilled-600M-ct2-int8", config.NLLB_REPO)
-            try:
-                self._translator.load(device, progress_cb=self._progress,
-                                      download_cb=self._download_progress, tracker=tracker)
-            finally:
-                self._drop_tracker(tracker)
+            engine = self._translator_engine_loaded or self._translation_engine
+            if engine == "opus":
+                src_override = config.SOURCE_LANGUAGES.get(self.settings.get("source_lang", "自动检测"))
+                tgt_code = config.TARGET_LANGUAGES.get(
+                    self.settings.get("target_lang", "中文（简体）"), ("zho_Hans", "zh")
+                )[0]
+                if src_override:
+                    src_code = config.WHISPER_TO_NLLB.get(src_override, "eng_Latn")
+                    direction = opus_direction(src_code, tgt_code)
+                    directions = [direction] if direction else list(config.OPUS_MT_REPOS.keys())
+                else:
+                    directions = list(config.OPUS_MT_REPOS.keys())
+                repo0 = config.OPUS_MT_REPOS[directions[0]]
+                tracker = self._new_tracker(f"opus-mt-{directions[0][0]}-{directions[0][1]}-ct2-int8", repo0)
+                try:
+                    self._translator.load(device, progress_cb=self._progress,
+                                          download_cb=self._download_progress, tracker=tracker,
+                                          directions=directions)
+                finally:
+                    self._drop_tracker(tracker)
+            else:
+                tracker = self._new_tracker("nllb-200-distilled-600M-ct2-int8", config.NLLB_REPO)
+                try:
+                    self._translator.load(device, progress_cb=self._progress,
+                                          download_cb=self._download_progress, tracker=tracker)
+                finally:
+                    self._drop_tracker(tracker)
             self._translator_ready = True
             self._translator_ready_evt.set()
             self._progress(f"翻译模型就绪（{self._translator.device}）")
@@ -696,6 +740,8 @@ class Pipeline:
             self._status("语音识别模型变更将在下次启动时生效")
         if old.get("device") != self.settings.get("device"):
             self._status("运行设备变更将在下次启动时生效")
+        if old.get("translation_engine") != self.settings.get("translation_engine"):
+            self._status("翻译引擎变更将在下次启动时生效")
         # 运行中打开翻译：按需加载翻译模型，后续句子立即开始翻译（不额外显示状态文字）；
         # 启动时是同语种（未加载翻译模型），运行中改成需要翻译的语言组合时按需加载
         if self._translation_enabled and (
@@ -1065,7 +1111,7 @@ class Pipeline:
 
     @staticmethod
     def _needs_translation(text: str, src_code: str, tgt_code: str) -> bool:
-        """是否需要调用 NLLB 翻译。
+        """是否需要调用翻译模型。
 
         跳过「不必要」的翻译：空文本；源语言与目标语言相同（指定源语言与目标语言一致，
         或自动检测出的语言与目标语言一致）；纯符号/数字（没有可翻译的字母文字）。
@@ -1078,6 +1124,13 @@ class Pipeline:
         if not any(ch.isalpha() for ch in text):
             # 纯数字/标点等：无可翻译的字母文字，跳过模型（原文照样显示）
             return False
+        return True
+
+    def _pair_supported(self, src_code: str, tgt_code: str) -> bool:
+        """当前翻译后端是否支持该语向（OPUS-MT 仅中英互译；NLLB 支持所有映射语种）。"""
+        engine = self._translator_engine_loaded or self._translation_engine
+        if engine == "opus":
+            return opus_direction(src_code, tgt_code) is not None
         return True
 
     def _apply_skipped_translation(self, seg: SubtitleSegment) -> None:
@@ -1218,7 +1271,8 @@ class Pipeline:
 
             code = self._nllb_src(task["src_lang"])
             tgt_code = task["tgt_code"]
-            if not self._needs_translation(seg.text, code, tgt_code):
+            if (not self._pair_supported(code, tgt_code)
+                    or not self._needs_translation(seg.text, code, tgt_code)):
                 if not self._translation_enabled:
                     continue
                 if task.get("kind") == "partial":

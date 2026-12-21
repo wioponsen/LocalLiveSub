@@ -535,6 +535,15 @@ def test_slider_spin_sync_and_partial_interval():
             assert abs(ctl.settings["overlay_opacity"] - 0.5) < 1e-6  # 背景不透明度不受影响
             win._apply_settings_to_ui(); app.processEvents()
             assert win.partial_ctrl.spin.value() == 1200 and win.partial_ctrl.slider.value() == 1200
+            # 翻译引擎选择：默认 NLLB，切到 OPUS 持久化，关闭实时翻译时禁用
+            assert win.engine_combo.currentData() == "nllb"
+            win.engine_combo.setCurrentIndex(win.engine_combo.findData("opus")); app.processEvents()
+            assert ctl.settings["translation_engine"] == "opus"
+            win.translate_cb.setChecked(False); app.processEvents()
+            assert not win.engine_combo.isEnabled()
+            win.translate_cb.setChecked(True); app.processEvents()
+            assert win.engine_combo.isEnabled()
+            win.engine_combo.setCurrentIndex(win.engine_combo.findData("nllb")); app.processEvents()
             from livesub.ui.styles import OVERLAY_TEXT_COLORS
             colors = {h.upper() for _, h in OVERLAY_TEXT_COLORS}
             assert {"#000000", "#FFFFFF", "#FF3B30", "#007AFF", "#34C759"}.issubset(colors), colors
@@ -717,6 +726,52 @@ def test_translate_optimization():
     print("translate_optimization: PASS")
 
 
+
+
+def test_translation_engine_opus():
+    """翻译引擎（OPUS-MT 中英快速）配置与选择逻辑（不下载模型）。"""
+    from livesub import config as cfg
+    from livesub.core.pipeline import Pipeline
+    from livesub.translate.opus_mt import opus_direction
+
+    assert opus_direction("eng_Latn", "zho_Hans") == ("en", "zh")
+    assert opus_direction("zho_Hans", "eng_Latn") == ("zh", "en")
+    assert opus_direction("eng_Latn", "jpn_Jpan") is None
+    assert opus_direction("zho_Hans", "zho_Hans") is None
+    assert ("en", "zh") in cfg.OPUS_MT_REPOS and ("zh", "en") in cfg.OPUS_MT_REPOS
+    assert "translation_engine" in cfg.DEFAULT_SETTINGS
+
+    class _C:
+        def _on_partial(self, s): pass
+        def _on_asr_final(self, s): pass
+        def _on_final(self, s): pass
+        def _on_status(self, t): pass
+        def _on_progress(self, t): pass
+        def _on_error(self, t): pass
+        def _on_warn(self, t): pass
+        def _on_level(self, v): pass
+        def _on_started(self): pass
+        def _on_stopped(self): pass
+        def _on_session(self, s): pass
+        def _on_download_progress(self, i): pass
+
+    base = dict(cfg.DEFAULT_SETTINGS)
+    base.update({"translation_engine": "opus", "source_lang": "English", "target_lang": "中文（简体）"})
+    p = Pipeline(base, None, _C())
+    assert p._translation_engine == "opus"
+    assert p._translator_needed() is True
+    assert p._pair_supported("eng_Latn", "zho_Hans") is True
+    assert p._pair_supported("eng_Latn", "jpn_Jpan") is False
+    # 目标不是中/英：opus 不支持，不加载翻译模型（跳过翻译）
+    s2 = dict(base, target_lang="日本語")
+    assert Pipeline(s2, None, _C())._translator_needed() is False
+    # 默认仍是 NLLB
+    s3 = dict(base, translation_engine="nllb")
+    p3 = Pipeline(s3, None, _C())
+    assert p3._translation_engine == "nllb" and p3._translator_needed() is True
+    print("translation_engine_opus: PASS")
+
+
 if __name__ == "__main__":
     test_downmix()
     test_split_long_text()
@@ -732,6 +787,7 @@ if __name__ == "__main__":
     test_minimize_to_tray_and_close_quits()
     test_slider_spin_sync_and_partial_interval()
     test_translate_optimization()
+    test_translation_engine_opus()
     test_ensure_stdio_none()
     test_frozen_paths()
     print("test_units: PASS")

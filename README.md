@@ -15,20 +15,20 @@
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-1B2E3B.svg" alt="Platform">
   <img src="https://img.shields.io/badge/python-3.10%2B-3776AB.svg" alt="Python">
   <img src="https://img.shields.io/badge/offline-100%25-2E8F84.svg" alt="Offline">
-  <img src="https://img.shields.io/badge/version-v0.4.0-3FB6A8.svg" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.5.0-3FB6A8.svg" alt="Version">
 </p>
 
 ---
 
-LocalLiveSub 是一款 Windows 桌面工具：实时采集**系统声音**（WASAPI loopback）或**麦克风**，用本地模型完成语音识别（faster-whisper）与翻译（NLLB-200），在桌面顶部以歌词式悬浮字幕条显示原文与译文；同时支持字幕记录、SRT/TXT/Markdown/JSON 导出、分段录音与全局快捷键。除首次下载模型外，全程离线运行，不上传任何音频或文本。
+LocalLiveSub 是一款 Windows 桌面工具：实时采集**系统声音**（WASAPI loopback）或**麦克风**，用本地模型完成语音识别（faster-whisper）与翻译（可选 NLLB-200 多语种或 OPUS-MT 中英快速），在桌面顶部以歌词式悬浮字幕条显示原文与译文；同时支持字幕记录、SRT/TXT/Markdown/JSON 导出、分段录音与全局快捷键。除首次下载模型外，全程离线运行，不上传任何音频或文本。
 
 ## 功能特性
 
 - **实时字幕**：说话时原文即时刷新（「半句刷新」间隔可调）；句末先显示原文，译文完成后自动补上
-- **本地识别与翻译**：faster-whisper（`small` / `medium` / `large-v3-turbo`）+ NLLB-200 600M；NVIDIA 显卡自动加速，失败自动回退 CPU
+- **本地识别与翻译**：faster-whisper（`small` / `medium` / `large-v3-turbo`）+ 可选翻译后端：NLLB-200 600M（多语种）或 OPUS-MT 中英快速模式（en↔zh，模型约 80MB/方向、CPU 更快）；NVIDIA 显卡自动加速，失败自动回退 CPU
 - **悬浮字幕条**：无边框、置顶、半透明；默认点击穿透（锁定）；解锁后可拖动并调整字号、原文颜色、译文颜色（各 13 种预设）；位置自动记忆
 - **实时翻译开关**：关闭后仅显示识别原文（不加载翻译模型）；运行中切换立即生效
-- **翻译侧优化**：说话中的半句（partial）只翻译最新一版，旧结果自动丢弃；最终句（final）始终完整翻译。源语言与目标语言相同或纯数字/符号等无需翻译时跳过 NLLB，直接把原文作为译文显示（字幕一条不少）
+- **翻译侧优化**：说话中的半句（partial）只翻译最新一版，旧结果自动丢弃；最终句（final）始终完整翻译。源语言与目标语言相同或纯数字/符号等无需翻译时跳过翻译模型，直接把原文作为译文显示（字幕一条不少）
 - **音源开关与设备**：「系统音源」「麦克风音源」各带独立开关（默认开系统音源、关麦克风音源），下拉框实时枚举系统的输出/输入设备；运行中可随时切换
 - **字幕记录与导出**：SQLite 落库；导出 SRT / TXT / Markdown / JSON；双时间戳（系统时间 | 相对开始时间）
 - **分段录音**：手动「开始录音 / 结束录音」，按来源保存 16k WAV 与对应字幕；支持多来源混音
@@ -101,7 +101,7 @@ python run.py
 ## 使用方法
 
 1. **打开音源**：看视频/网课打开「系统音源」；面对面/自己说话打开「麦克风音源」；会议双方都说话则两个都打开。下拉框可选具体设备（「↻」重新枚举设备），默认跟随系统当前输出/输入。
-2. **选择语言**：源语言（默认自动检测）与「翻译为」。
+2. **选择语言与翻译引擎**：源语言（默认自动检测）、「翻译为」以及「翻译引擎」（默认 NLLB-200 多语种；中英互译可改选 OPUS-MT 快速模式）。
 3. **调整识别参数**：按需拉动「断句静音」「句子合并窗口」「半句刷新」滑块，或在右侧数值框直接输入数值（默认 600 / 0 / 900 ms 适合多数场景）。
 4. **点击「开始」**：状态变为「正在运行」后开始识别；顶部「实时翻译」可随时开关。
 5. **显示字幕条**：打开「悬浮字幕条」卡片标题右侧的「显示字幕条」开关。
@@ -154,6 +154,7 @@ python run.py
 |---|---|---|
 | 源语言 | 自动检测 | 音频语言；不确定就选「自动检测」，已知语言时可指定以提升准确率 |
 | 翻译为 | 中文（简体） | 目标语言；关闭「实时翻译」时不可选。与源语言相同时不会加载翻译模型，直接把原文作为译文显示（改选其他语言后立即生效） |
+| 翻译引擎 | NLLB-200（多语种） | `NLLB-200（多语种）`：支持 200 种语言（模型约 650MB）；`OPUS-MT（中英快速）`：仅中英互译（en↔zh，模型约 80MB/方向、CPU 更快），其他语言组合会跳过翻译并显示原文。**仅启动时生效**（运行中锁定） |
 
 ### 「悬浮字幕条」卡片
 
@@ -191,9 +192,10 @@ python run.py
 | `large-v3-turbo`（默认） | ~1.6 GB | 精度与速度平衡最好 |
 | `medium` | ~1.5 GB | 显存更省 |
 | `small` | ~0.5 GB | CPU 也能实时 |
-| NLLB-200 600M ct2 int8 | ~0.65 GB | 翻译模型，开启翻译时自动下载 |
+| NLLB-200 600M ct2 int8 | ~0.65 GB | 翻译模型（多语种），引擎选 NLLB-200 且开启翻译时自动下载 |
+| OPUS-MT en↔zh ct2 int8 | ~80 MB/方向 | 中英快速翻译模型，引擎选 OPUS-MT 且开启翻译时自动下载 |
 
-模型首次使用自动从 HuggingFace 下载到程序目录 `models\`（也可在界面底部用「迁移模型…」迁移到其他磁盘）。可手动下载 `mobiuslabsgmbh/faster-whisper-large-v3-turbo` 与 `JustFrederik/nllb-200-distilled-600M-ct2-int8` 放入对应目录离线使用。
+模型首次使用自动从 HuggingFace 下载到程序目录 `models\`（也可在界面底部用「迁移模型…」迁移到其他磁盘）。可手动下载 `mobiuslabsgmbh/faster-whisper-large-v3-turbo`、`JustFrederik/nllb-200-distilled-600M-ct2-int8` 或 OPUS-MT 模型（`Zoowr/opus-mt-en-zh-ct2-int8` 放入 `models\opus-mt-en-zh-ct2\`、`jiangzhuo9357/opus-mt-zh-en-ct2` 放入 `models\opus-mt-zh-en-ct2\`）离线使用。
 
 ## 常见问题
 
@@ -207,6 +209,7 @@ python run.py
 | 外放时麦克风重复识别 | 外放时选「系统声音」；使用麦克风时建议戴耳机 |
 | 翻译为空 | 翻译模型可能仍在后台加载，稍等即可；查看左下角运行日志 |
 | 源语言与目标语言相同 | 不会加载翻译模型，字幕直接以原文显示；若要翻译请把「翻译为」改成其他语言 |
+| 选择了 OPUS-MT，但目标语言不是中文/英文 | OPUS-MT 仅支持中英互译，其他语言组合会跳过翻译并显示原文；请把翻译引擎改回 NLLB-200（多语种） |
 
 更多问题、打包说明与开发细节见 [docs/开发文档.md](docs/开发文档.md)，架构设计见 [docs/方案设计.md](docs/方案设计.md)。
 
@@ -221,6 +224,11 @@ pyinstaller LocalLiveSub.spec --noconfirm
 
 ## 更新记录
 
+### v0.5.0
+- 新增「翻译引擎」选择：NLLB-200（多语种）或 OPUS-MT（中英快速，仅 en↔zh，模型约 80MB/方向，CPU 更快；支持 GPU 优先/CPU 回退）
+- OPUS-MT 复用下载进度/镜像回退/中断取消；不支持的语种组合自动跳过翻译并显示原文
+- 界面截图/关于页版本更新为 v0.5.0
+
 ### v0.4.0
 - 悬浮字幕条：背景不透明度与文字不透明度分开设置（背景可调至 0，即纯透明背景）
 - 原文/译文颜色预设扩展到 13 种（新增黑、白、红、蓝、绿、黄等高对比颜色）
@@ -232,7 +240,7 @@ pyinstaller LocalLiveSub.spec --noconfirm
 
 - **界面**：PySide6（Qt 6）
 - **语音识别**：faster-whisper / CTranslate2
-- **翻译**：NLLB-200 distilled 600M（CTranslate2 int8）+ SentencePiece
+- **翻译**：NLLB-200 distilled 600M（CTranslate2 int8，多语种）或 OPUS-MT（CTranslate2 int8，中英互译）+ SentencePiece
 - **语音活动检测**：Silero VAD（ONNX Runtime）
 - **音频采集**：PyAudioWPatch（WASAPI loopback）+ python-sounddevice
 - **模型下载**：Hugging Face Hub
@@ -255,6 +263,7 @@ pyinstaller LocalLiveSub.spec --noconfirm
 - [faster-whisper](https://github.com/SYSTRAN/faster-whisper) / [CTranslate2](https://github.com/OpenNMT/CTranslate2)（MIT）
 - [OpenAI Whisper](https://github.com/openai/whisper) 语音识别模型（MIT）
 - [NLLB-200](https://huggingface.co/facebook/nllb-200-distilled-600M)（Meta AI，CC-BY-NC 4.0）
+- [OPUS-MT](https://huggingface.co/Helsinki-NLP)（Helsinki-NLP，Apache-2.0）
 - [Silero VAD](https://github.com/snakers4/silero-vad)（MIT）
 - [ONNX Runtime](https://onnxruntime.ai/)（MIT）
 - [PySide6 / Qt for Python](https://doc.qt.io/qtforpython-6/)（LGPL-3.0）
