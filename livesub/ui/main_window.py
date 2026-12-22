@@ -20,7 +20,7 @@ from .. import config
 from ..audio.capture import list_microphone_devices, list_output_devices
 from ..core.bus import AppController
 from ..core.hotkeys import ACTION_IDS, ACTIONS, RECOMMENDED_HOTKEYS, HotkeyManager, normalize_hotkey
-from ..core.models import SubtitleSegment
+from ..core.models import SubtitleSegment, strip_display_prefix
 from ..storage.store import EXPORTERS, SubtitleStore
 from .overlay import OverlayBar
 from .styles import PANEL_QSS, OVERLAY_TEXT_COLORS
@@ -443,9 +443,14 @@ class MainWindow(QMainWindow):
         self.store = store
         self.overlay = OverlayBar(self.ctl.settings)
         self._session_id: int = 0
-        self._current_partial: SubtitleSegment | None = None
         self._partial_utt: int | None = None
         self._final_count = 0
+        # 翻译结果先于原文到达（Qt 跨线程信号顺序不保证）时暂存译文，追加历史时回填
+        self._pending_tr: dict = {}
+        self._pending_preview_tr: dict = {}
+        # 当前主预览显示的 final 的 key（prefix final 用 audio_key，普通 final 用 seg_id），
+        # 用于 _on_final 精确回填（同一文本重复出现也不会错配）
+        self._preview_final_key = None
         self._closing = False
 
         self.setWindowTitle("LocalLiveSub · 本地 AI 实时字幕")
@@ -1490,12 +1495,14 @@ class MainWindow(QMainWindow):
         self.history_list.clear()
         self._final_count = 0
         self.count_label.setText("0 条")
-        self._current_partial = None
         self.preview_source.setText("")
         self.preview_translation.setText("")
         self.preview_partial.setText("")
         self.preview_partial_tr.setText("")
         self._partial_utt = None
+        self._pending_tr.clear()
+        self._pending_preview_tr.clear()
+        self._preview_final_key = None
         self.ctl.start(store=self.store)
 
     def _do_stop(self) -> None:
@@ -1568,23 +1575,63 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ subtitles
     def _on_partial(self, seg: SubtitleSegment) -> None:
         """流式更新：原文即时显示；译文候选另起一行（不覆盖原文，也不等它）。"""
-        self._current_partial = seg
         utt = (seg.extra or {}).get("utt_id")
-        if utt is not None and utt != self._partial_utt:
+        new_utt = utt is not None and utt != self._partial_utt
+        if new_utt:
             self._partial_utt = utt
             self.preview_partial_tr.setText("")
         if seg.translation:
+            cur_src = self.preview_partial.text()
+            cur_raw = cur_src[2:] if cur_src.startswith("▸ ") else cur_src
+            if seg.text and (not cur_raw or (seg.text.startswith(cur_raw) and seg.text != cur_raw)):
+                # 译文副本带原文快照：候选原文还停在更旧的版本时同步到较新版本，
+                # 但不把已经显示的新候选原文回退成旧快照
+                self.preview_partial.setText(f"▸ {seg.text}")
             self.preview_partial_tr.setText(f"▸ {seg.translation}")
         else:
             self.preview_partial.setText(f"▸ {seg.text}")
         self.overlay.push_partial(seg)
 
+    @staticmethod
+    def _seg_key(seg: SubtitleSegment):
+        """历史条目的稳定 key：prefix final 用 audio_key，普通 final 用 seg_id。"""
+        akey = (seg.extra or {}).get("audio_key")
+        return akey if akey else (seg.seg_id or None)
+
     def _on_asr_final(self, seg: SubtitleSegment) -> None:
         """ASR 完成：原文先上屏，不等翻译。"""
-        self._current_partial = None
+        if (seg.extra or {}).get("prefix_final"):
+            # 长句候选的完整句前缀：已确认的完整句也要在主预览/悬浮条上更新（否则用户
+            # 看到切出来的句子没有上屏）；当前候选（剩余部分）继续流式更新，不清空。
+            # 若当前候选里还带着已 final 的前缀，立即把前缀从候选显示里收掉。
+            cur = self.preview_partial.text()
+            raw = cur[2:] if cur.startswith("▸ ") else cur
+            remain = strip_display_prefix(raw, seg.text)
+            if remain != raw.strip():
+                # 清掉旧候选译文（它包含已 final 的前缀），等剩余部分的新译文
+                self.preview_partial_tr.setText("")
+                if remain:
+                    self.preview_partial.setText(f"▸ {remain}")
+                else:
+                    self.preview_partial.setText("")
+                    self._partial_utt = None
+            self._preview_final_key = self._seg_key(seg)
+            self.preview_source.setText(seg.text)
+            if self.ctl.settings.get("translation_enabled", True):
+                key = self._preview_final_key
+                pre = self._pending_preview_tr.pop(key, None) if key is not None else None
+                self.preview_translation.setText(pre or "翻译中…")
+            else:
+                self.preview_translation.setText("")
+            self.overlay.push_prefix_final(seg)
+            self._append_history(seg)
+            return
+        self._preview_final_key = self._seg_key(seg)
         self.preview_source.setText(seg.text)
         if self.ctl.settings.get("translation_enabled", True):
-            self.preview_translation.setText("翻译中…")
+            key = self._preview_final_key
+            pre = self._pending_preview_tr.pop(key, None) if key is not None else None
+            self.preview_translation.setText(pre or "翻译中…")
         else:
             self.preview_translation.setText("")
         self.preview_partial.setText("")
@@ -1595,13 +1642,29 @@ class MainWindow(QMainWindow):
 
     def _on_final(self, seg: SubtitleSegment) -> None:
         """翻译完成：补齐当前预览与历史里对应的译文。"""
-        if self.preview_source.text() == seg.text:
+        key = self._seg_key(seg)
+        if key is not None:
+            matched_preview = self._preview_final_key == key
+        else:
+            matched_preview = self.preview_source.text() == seg.text
+        if matched_preview:
             if not self.ctl.settings.get("translation_enabled", True):
                 self.preview_translation.setText("")
             else:
                 self.preview_translation.setText(seg.translation or "（翻译不可用）")
+        elif seg.translation:
+            # 译文比原文先到（不同线程信号顺序不保证）：暂存，等 asr_final 上屏时直接用
+            if key is not None:
+                self._pending_preview_tr[key] = seg.translation
+                if len(self._pending_preview_tr) > 32:
+                    self._pending_preview_tr.pop(next(iter(self._pending_preview_tr)), None)
         self.overlay.update_final(seg)
-        self._update_history_translation(seg)
+        if not self._update_history_translation(seg) and seg.translation:
+            # 这条字幕的原文 asr_final 尚未到达（跨线程信号乱序）：先记下译文
+            if key is not None:
+                self._pending_tr[key] = seg.translation
+                if len(self._pending_tr) > 64:
+                    self._pending_tr.pop(next(iter(self._pending_tr)), None)
 
     @staticmethod
     def _history_stamp(seg: SubtitleSegment) -> str:
@@ -1618,46 +1681,65 @@ class MainWindow(QMainWindow):
     def _append_history(self, seg: SubtitleSegment) -> None:
         self._final_count += 1
         stamp = self._history_stamp(seg)
+        key = self._seg_key(seg)
+        pending = self._pending_tr.pop(key, None) if key is not None else None
+        if pending and not seg.translation:
+            seg = SubtitleSegment(
+                text=seg.text, translation=pending, language=seg.language,
+                source=seg.source, is_final=seg.is_final, seg_id=seg.seg_id,
+                t_start=seg.t_start, t_end=seg.t_end, ts=seg.ts,
+                session_id=seg.session_id, extra=dict(seg.extra),
+            )
         item = QListWidgetItem(self._history_text(stamp, seg))
-        item.setData(Qt.UserRole, seg.as_dict())
+        d = seg.as_dict()
+        akey = (seg.extra or {}).get("audio_key")
+        if akey:
+            d["audio_key"] = akey
+        item.setData(Qt.UserRole, d)
         item.setData(Qt.UserRole + 1, stamp)
         self.history_list.addItem(item)
         self.history_list.scrollToBottom()
         self.count_label.setText(f"{self._final_count} 条")
         self.export_btn.setEnabled(True)
 
-    def _update_history_translation(self, seg: SubtitleSegment) -> None:
-        """翻译到后，按 seg_id 找到历史条目补译文。"""
+    def _update_history_translation(self, seg: SubtitleSegment) -> bool:
+        """翻译到后，按 seg_id / audio_key 找到历史条目补译文。返回是否找到条目。"""
         key = seg.seg_id
-        if not key:
-            return
+        akey = (seg.extra or {}).get("audio_key")
+        if not key and not akey:
+            return False
         for i in range(self.history_list.count() - 1, -1, -1):
             item = self.history_list.item(i)
             data = item.data(Qt.UserRole) or {}
-            if data.get("id") == key:
+            if (key and data.get("id") == key) or (akey and data.get("audio_key") == akey):
                 stamp = item.data(Qt.UserRole + 1) or self._history_stamp(seg)
                 item.setText(self._history_text(stamp, seg))
                 d = item.data(Qt.UserRole) or {}
                 d["translation"] = seg.translation
                 item.setData(Qt.UserRole, d)
-                return
+                return True
+        return False
 
     def _on_clear_history(self) -> None:
         self.history_list.clear()
+        self._pending_tr.clear()
         self._final_count = 0
         self.count_label.setText("0 条")
         if self._session_id:
             try:
-                self.store.delete_session(self._session_id)
+                if self.ctl.running:
+                    # 运行中：只清空当前会话的字幕记录，保留会话行。Pipeline 仍持有这个
+                    # session_id 并在继续落库；若直接删会话，后续 add_segment 会触发
+                    # FOREIGN KEY constraint failed 而丢字幕。
+                    self.store.clear_session_segments(self._session_id)
+                else:
+                    self.store.delete_session(self._session_id)
+                    # 会话记录被清掉后重新建一条空会话，后续导出/落库仍可用
+                    self._session_id = self.store.start_session(
+                        self.src_combo.currentText(), self.tgt_combo.currentText(), self.model_combo.currentData()
+                    )
             except Exception:
                 pass
-            # 会话记录被清掉后重新建一条空会话，后续字幕仍可落库
-            try:
-                self._session_id = self.store.start_session(
-                    self.src_combo.currentText(), self.tgt_combo.currentText(), self.model_combo.currentData()
-                )
-            except Exception:
-                self._session_id = 0
 
     def _on_export(self) -> None:
         segments = self.store.get_segments(self._session_id) if self._session_id else []

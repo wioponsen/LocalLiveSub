@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 )
 
 from .styles import OVERLAY_QSS, OVERLAY_TEXT_COLORS
-from ..core.models import SubtitleSegment
+from ..core.models import SubtitleSegment, strip_display_prefix
 
 
 class OverlayBar(QWidget):
@@ -28,6 +28,9 @@ class OverlayBar(QWidget):
         super().__init__(parent)
         self.settings = settings
         self._hist: list[dict] = []   # 最近完成的条目：{"id","source","translation"}
+        # 翻译结果可能比原文先到（不同线程 emit 的 Qt 队列顺序不保证）：
+        # 暂存按 key 的待回填译文，push_final/push_prefix_final 时再应用
+        self._pending_tr: dict = {}
         self._partial_text = ""        # 当前句（流式）原文
         self._partial_tr = ""          # 当前句（流式）译文
         self._partial_lang = ""        # 当前句语言（用于按语言调整原文字号）
@@ -460,10 +463,17 @@ class OverlayBar(QWidget):
         以 utt_id 区分句子：新句子开始时清掉上一句的译文候选。
         """
         utt = (seg.extra or {}).get("utt_id")
-        if utt is not None and utt != self._partial_utt:
+        new_utt = utt is not None and utt != self._partial_utt
+        if new_utt:
             self._partial_utt = utt
             self._partial_tr = ""
         if seg.translation:
+            cur = (self._partial_text or "").strip()
+            if seg.text and (not cur or (seg.text.startswith(cur) and seg.text != cur)):
+                # 译文副本带原文快照：只在当前候选原文更旧时同步（不回退新原文）
+                self._partial_text = seg.text
+                if seg.language:
+                    self._partial_lang = seg.language
             if seg.translation == self._partial_tr:
                 return
             self._partial_tr = seg.translation
@@ -482,30 +492,72 @@ class OverlayBar(QWidget):
         self._partial_lang = ""
         self._partial_utt = None
 
-    def push_final(self, seg: SubtitleSegment) -> None:
-        """ASR 完成（原文先到）：加入历史并显示原文；译文后续可能为空。"""
-        self._clear_partial()
-        src = seg.text or ""
-        tr = seg.translation or ""
+    @staticmethod
+    def _final_key(seg: SubtitleSegment):
+        """历史条目 id：prefix final 用稳定的 audio_key（翻译回来的副本即使没有
+        seg_id 也能对上原文条目）。"""
+        return (seg.extra or {}).get("audio_key") or seg.seg_id or id(seg)
+
+    def _append_hist(self, seg: SubtitleSegment) -> None:
+        key = self._final_key(seg)
+        pending = self._pending_tr.pop(key, None)
+        tr = seg.translation or (pending or "")
+        for h in self._hist:
+            if h.get("id") == key:
+                h["source"] = seg.text or ""
+                if tr:
+                    h["translation"] = tr
+                h["language"] = seg.language or ""
+                return
         # 原文始终保存，「是否显示原文」在渲染时决定 → 运行中切换即时生效
-        self._hist.append({"id": seg.seg_id or id(seg), "source": src, "translation": tr,
+        self._hist.append({"id": key, "source": seg.text or "",
+                           "translation": tr,
                            "language": seg.language or ""})
         n = max(1, int(self.settings.get("overlay_lines", 2)))
         self._hist = self._hist[-n:]
+
+    def push_final(self, seg: SubtitleSegment) -> None:
+        """ASR 完成（原文先到）：加入历史并显示原文；译文后续可能为空。"""
+        self._clear_partial()
+        self._append_hist(seg)
+        self._render()
+
+    def push_prefix_final(self, seg: SubtitleSegment) -> None:
+        """长句候选里已确认的完整句前缀：只追加历史，不清空当前候选。
+
+        当前候选（原文/译文两行）属于同一段语音的剩余部分，会继续流式更新；
+        若候选里还带着刚确认的前缀，立即把这段前缀从候选显示里收掉（避免
+        同一句同时出现在历史和候选里）。
+        """
+        self._append_hist(seg)
+        if self._partial_text:
+            remain = strip_display_prefix(self._partial_text, seg.text)
+            if remain != self._partial_text.strip():
+                self._partial_text = remain
+                self._partial_tr = ""   # 旧译文包含前缀，等剩余部分的新译文
+                if not remain:
+                    self._partial_lang = ""
+                    self._partial_utt = None
         self._render()
 
     def update_final(self, seg: SubtitleSegment) -> None:
         """翻译完成（译文后到）：找到对应条目补上译文。"""
-        key = seg.seg_id or id(seg)
+        key = self._final_key(seg)
         for h in self._hist:
             if h.get("id") == key:
                 h["translation"] = seg.translation or ""
+                self._pending_tr.pop(key, None)
                 self._render()
                 return
-        # 找不到（已滚出窗口）就不动
+        # 条目还没创建（翻译结果比原文先到）：先记下来，push_final 时会回填
+        if seg.translation:
+            self._pending_tr[key] = seg.translation
+            if len(self._pending_tr) > 64:
+                self._pending_tr.pop(next(iter(self._pending_tr)), None)
 
     def clear(self) -> None:
         self._hist.clear()
+        self._pending_tr.clear()
         self._clear_partial()
         self._render()
 

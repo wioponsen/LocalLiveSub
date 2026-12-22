@@ -181,6 +181,244 @@ def test_audio_reconfigure():
         capture.SystemAudioSource, capture.MicrophoneSource, capture.time.sleep = orig_sys, orig_mic, orig_sleep
 
 
+def test_sentence_prefix_split():
+    """候选长句的完整句前缀拆分（音频级切分）：
+    - 句界识别（中英标点、小数点/缩写/短句保护）；
+    - 前缀（完整句累计）达到目标长度且之后还有未说完的剩余句时，按词级时间戳
+      切前缀音频：前缀作为 prefix final（extra.prefix_final）发出，Segmenter 把
+      剩余音频迁到新 utt_id 继续候选（最终识别不再整段重识别前缀）；
+    - 关闭句界拆分时（sentence_split_enabled=False）退回旧行为（不拆）。"""
+    import queue
+    import time
+    from livesub import config as cfg
+    from livesub.asr.whisper_engine import AsrResult
+    from livesub.core.pipeline import Pipeline, _Segmenter, _Utterance, _split_complete_sentences
+
+    sp = _split_complete_sentences
+    assert sp("Hello everyone, welcome to today's meeting.") == ["Hello everyone, welcome to today's meeting."]
+    assert sp("Hello everyone, welcome to today's meeting. The weather is nice today.") == [
+        "Hello everyone, welcome to today's meeting.", "The weather is nice today."]
+    assert sp("Version 3.14 is out. We upgrade") == ["Version 3.14 is out."]
+    assert sp("No punctuation and keeps going") == []
+    assert sp("你好，欢迎参加今天的会议。今天天气不错") == ["你好，欢迎参加今天的会议。"]
+    assert sp("Hi. Ok.") == []
+    assert sp("A. B. C. is short") == []
+
+    class _Col:
+        def __init__(self):
+            self.partials, self.asr, self.finals, self.errors = [], [], [], []
+        def _on_partial(self, s): self.partials.append(s)
+        def _on_asr_final(self, s): self.asr.append(s)
+        def _on_final(self, s): self.finals.append(s)
+        def _on_status(self, t): pass
+        def _on_progress(self, t): pass
+        def _on_error(self, t): self.errors.append(t)
+        def _on_warn(self, t): pass
+        def _on_level(self, v): pass
+        def _on_started(self): pass
+        def _on_stopped(self): pass
+        def _on_session(self, s): pass
+        def _on_download_progress(self, i): pass
+
+    sa = 16000
+    t1 = "Hello everyone, welcome to today's meeting."
+    t2 = "The weather is really nice today."
+
+    def _words(a, b, text):
+        ws = text.split()
+        step = (b - a) / len(ws)
+        return [(a + i * step, a + (i + 1) * step, (" " + w if i else w)) for i, w in enumerate(ws)]
+
+    def _mk(split_enabled=True):
+        settings = dict(cfg.DEFAULT_SETTINGS)
+        settings.update({"translation_enabled": False, "source_lang": "English",
+                         "sentence_split_enabled": split_enabled})
+        col = _Col()
+        p = Pipeline(settings, None, col)
+        p._translate_settings = (None, "zho_Hans", "中文（简体）")
+        seg = _Segmenter(p, queue.Queue())
+        seg._seg_counter = 1
+        p._segmenter = seg
+        return p, col, seg
+
+    p, col, seg = _mk()
+    # 用 3 句文本：t1 短（35 字符/2s，未达 5s/40 字符目标）→ 不切，等累计够长；
+    # t1+t2 前缀够长且 t3 已开始（有剩余）→ 在 t2 句末（4.0s）切开，prefix 为 t1+t2
+    t3 = "Let's go for a walk in the park after lunch."
+    audio = np.zeros(7 * sa, dtype=np.float32)
+    words3 = _words(0, 2.0, t1) + _words(2.0, 4.0, t2) + _words(4.0, 6.0, t3)
+    text3 = t1 + " " + t2 + " " + t3
+    res = AsrResult(text3, "en", 0.99, 7.0, segments=[(0.0, 6.0, text3, words3)])
+    # 较短前缀（只有 t1 完成）未满足目标：不切
+    r_short = AsrResult(t1 + " " + "The weather is", "en", 0.99, 7.0,
+                        segments=[(0.0, 7.0, t1 + " The weather is",
+                                   _words(0, 2.0, t1) + _words(2.0, 3.5, "The weather is"))])
+    assert p._try_prefix_split(r_short, 10, "system", 0.0, 7.0, audio, None, "zho_Hans", "中文（简体）") is None
+    assert p._prefix_final_count == 0 and not col.asr
+    # 看到够长的前缀（t1+t2，t3 已有剩余）→ 立即切出 prefix final
+    #（v0.5.3 起不再要求连续两次 partial 完全一致：Whisper partial 会改写词，
+    # “足够长 + 完整句界 + 有剩余” 本身已能防止切出过短碎片）
+    assert p._try_prefix_split(res, 10, "system", 0.0, 7.0, audio, None, "zho_Hans", "中文（简体）") is True
+    assert p._prefix_final_count == 1 and len(col.asr) == 1
+    a = col.asr[0]
+    assert a.extra.get("prefix_final") is True and a.text == (t1 + " " + t2), (a.extra, a.text)
+    assert abs((a.t_start or 0.0) - 0.0) < 1e-3 and abs((a.t_end or 0.0) - 4.0) < 1e-2, (a.t_start, a.t_end)
+    assert 10 in p._cancelled
+    # Segmenter 收到切分事件：剩余 3s 音频迁到新 utt，t_start 前进到切点 4.0
+    st = seg._state("system")
+    st.utt = _Utterance(seg_id=10, source="system", t_start=0.0, last_voice_t=7.0, audio=[audio])
+    assert seg._apply_splits(time.monotonic())
+    new_utt = st.utt
+    assert new_utt.seg_id != 10
+    assert abs(new_utt.t_start - 4.0) < 1e-3 and abs(new_utt.duration() - 3.0) < 1e-3, (
+        new_utt.t_start, new_utt.duration())
+    # 新 utt 还能继续切它的下一句（不同 utt id 不相互干扰）
+    t2b = "The weather is really nice today and everyone wants to go outside."
+    res2 = AsrResult(t2b + " Let's go", "en", 0.99, 4.0,
+                     segments=[(0.0, 4.0, t2b + " Let's go",
+                                _words(0, 2.0, t2b) + _words(2.0, 4.0, "Let's go"))])
+    assert p._try_prefix_split(res2, new_utt.seg_id, "system", 4.0, 8.0, new_utt.concat(),
+                               None, "zho_Hans", "中文（简体）") is True
+    assert p._prefix_final_count == 2 and col.asr[-1].text == t2b
+    assert abs((col.asr[-1].t_start or 0.0) - 4.0) < 1e-3 and abs((col.asr[-1].t_end or 0.0) - 6.0) < 1e-2
+
+    # 关闭开关：不拆分（旧行为）
+    p2, col2, seg2 = _mk(split_enabled=False)
+    assert p2._try_prefix_split(res, 11, "system", 0.0, 6.0, audio, None, "zho_Hans", "中文（简体）") is None
+    assert p2._try_prefix_split(res, 11, "system", 0.0, 6.0, audio, None, "zho_Hans", "中文（简体）") is None
+    assert p2._prefix_final_count == 0 and not col2.asr
+
+    # 剩余音频太短（离末尾 < 0.25s）：不切，留给自然 final
+    short = np.zeros(int(2.1 * sa), dtype=np.float32)
+    p3, col3, seg3 = _mk()
+    res3 = AsrResult(t1, "en", 0.99, 2.1, segments=[(0.0, 2.0, t1, _words(0, 2.0, t1))])
+    assert p3._try_prefix_split(res3, 12, "system", 0.0, 2.1, short, None, "zho_Hans", "中文（简体）") is None
+    assert p3._try_prefix_split(res3, 12, "system", 0.0, 2.1, short, None, "zho_Hans", "中文（简体）") is None
+    assert p3._prefix_final_count == 0
+
+    # 自然 final 已排队（_finalising）后，迟到 partial 不得再拆前缀（防重复字幕）
+    p4, col4, seg4 = _mk()
+    p4._enqueue_asr("final", 13, "system", 0.0, 6.0, audio, True)
+    assert p4._try_prefix_split(res, 13, "system", 0.0, 6.0, audio, None, "zho_Hans", "中文（简体）") is None
+    assert p4._prefix_final_count == 0
+
+    # 兜底剥离：已切前缀的 utt 若最终识别文本仍带前缀（例如音频未来得及切），剥掉前缀
+    assert p4._strip_prefix_text("Hello everyone, welcome to today's meeting. Next part",
+                                 t1) == "Next part"
+
+    # ---- 中文：Whisper 常常不输出句末标点 → 退化为按 ASR 分段边界切（仍受目标长度/剩余约束）
+    from livesub.core.pipeline import _is_cjk_dominant, _join_segment_texts
+    assert _is_cjk_dominant("对我做了介绍 那么我想说的是呢")
+    assert not _is_cjk_dominant("Hello everyone welcome")
+    assert _join_segment_texts(["对我做了介绍", "那么我想说的是呢"]) == "对我做了介绍那么我想说的是呢"
+    assert _join_segment_texts(["Hello.", "World."]) == "Hello. World."
+    p5, col5, seg5 = _mk()
+    p5.settings["source_lang"] = "中文"
+    z1, z2, z3, z4 = "对我做了介绍", "那么我想说的是呢", "大家如果对我的研究感兴趣呢", "那我们就开始吧"
+    zaudio = np.zeros(9 * sa, dtype=np.float32)
+    zwords = []
+    zsegs = []
+    cursor = 0.0
+    for txt, dur_s in ((z1, 1.3), (z2, 1.8), (z3, 2.0), (z4, 1.5)):
+        ws = []
+        step = dur_s / max(1, len(txt))
+        for i, ch in enumerate(txt):
+            ws.append((cursor + i * step, cursor + (i + 1) * step, ch))
+        zsegs.append((cursor, cursor + dur_s, txt, ws))
+        zwords.extend(ws)
+        cursor += dur_s + 0.5
+    zres = AsrResult("".join(x[2] for x in zsegs), "zh", 0.99, 9.0, segments=zsegs[:3])
+    # 前两段前缀约 2.6s（<5s 目标）→ 不切（不等同于标点缺失时只在 max_s 硬切）
+    assert p5._try_prefix_split(zres, 20, "system", 0.0, 6.0, zaudio, None,
+                                "zho_Hans", "中文（简体）") is None
+    assert p5._prefix_final_count == 0
+    zsegs4 = zsegs[:4]
+    zres4 = AsrResult("".join(x[2] for x in zsegs4), "zh", 0.99, 9.0, segments=zsegs4)
+    assert p5._try_prefix_split(zres4, 20, "system", 0.0, 9.0, zaudio, None,
+                                "zho_Hans", "中文（简体）") is True
+    assert p5._prefix_final_count == 1 and len(col5.asr) == 1
+    za = col5.asr[0]
+    assert za.extra.get("prefix_final") is True
+    assert za.text == z1 + z2 + z3, za.text
+    assert abs((za.t_start or 0.0) - 0.0) < 1e-3 and abs((za.t_end or 0.0) - 6.1) < 0.05, (za.t_start, za.t_end)
+    # 去标点后拼接不能丢字、不能插空格（中文显示/翻译都需要连续文本）
+    assert " " not in za.text
+    print("sentence_prefix_split: PASS")
+
+
+def test_prefix_split_ui_out_of_order():
+    """UI 回归（离屏 Qt）：跨线程信号乱序时，切分前缀 final 与普通 final 的译文回填不能丢。
+    - 翻译结果（final 信号）先于原文（asr_final）到达：历史条目/悬浮字幕条/主预览要补上译文；
+    - 前缀 final 回填历史后，当前候选的重复前缀要收掉；
+    - 新 utt 的候选译文先于候选原文到达时，等原文到了再一起显示。"""
+    import os
+    from PySide6.QtWidgets import QApplication
+    from livesub import config as cfg
+    from livesub.core.bus import AppController
+    from livesub.core.models import SubtitleSegment
+    from livesub.storage.store import SubtitleStore
+    from livesub.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication(["test"])
+    root = tempfile.mkdtemp(prefix="livesub_ui_ooo_")
+    saved = (cfg.DATA_DIR, cfg.DB_PATH, cfg.SETTINGS_PATH)
+    cfg.DATA_DIR = __import__("pathlib").Path(root)
+    cfg.DB_PATH = cfg.DATA_DIR / "livesub.db"
+    cfg.SETTINGS_PATH = cfg.DATA_DIR / "settings.json"
+    try:
+        cfg.ensure_dirs()
+        cfg.save_settings(dict(cfg.DEFAULT_SETTINGS))
+        store = SubtitleStore(str(cfg.DB_PATH))
+        ctl = AppController(store=store)
+        win = MainWindow(ctl, store)
+        try:
+            pf = SubtitleSegment(text="Hello everyone, welcome to today's meeting.", translation="",
+                                 language="en", is_final=True, seg_id=1, t_start=0.4, t_end=3.5,
+                                 ts=1000.0, extra={"utt_id": 1, "prefix_final": True, "audio_key": "1:1"})
+            pft = SubtitleSegment(text=pf.text, translation="大家好，欢迎参加今天的会议。",
+                                  language="en", is_final=True, seg_id=1, t_start=0.4, t_end=3.5,
+                                  ts=1000.0, extra={"utt_id": 1, "prefix_final": True, "audio_key": "1:1"})
+            # 译文比原文先到
+            win._on_final(pft)
+            win._on_asr_final(pf)
+            assert win.history_list.count() == 1
+            assert "大家好，欢迎参加今天的会议。" in win.history_list.item(0).text()
+            assert win.overlay._hist[-1]["translation"] == "大家好，欢迎参加今天的会议。"
+            assert win.preview_source.text() == pf.text
+            assert win.preview_translation.text() == pft.translation
+            # 普通 final 同样乱序：主预览与历史都不能卡在“翻译中…”
+            f = SubtitleSegment(text="The weather is really nice today.", translation="",
+                                language="en", is_final=True, seg_id=2, t_start=3.5, t_end=5.5,
+                                ts=1001.0, extra={"utt_id": 2})
+            ft = SubtitleSegment(text=f.text, translation="今天天气真的很好。", language="en",
+                                 is_final=True, seg_id=2, t_start=3.5, t_end=5.5, ts=1001.0,
+                                 extra={"utt_id": 2})
+            win._on_final(ft)
+            win._on_asr_final(f)
+            assert win.preview_translation.text() == "今天天气真的很好。"
+            assert "今天天气真的很好。" in win.history_list.item(1).text()
+            assert win.overlay._hist[-1]["translation"] == "今天天气真的很好。"
+            # 候选：新 utt 的译文副本先于原文 partial 到达时，原文快照也要同步更新
+            win._on_partial(SubtitleSegment(text="Let's go for a walk", translation="",
+                                            language="en", extra={"utt_id": 5}))
+            win._on_partial(SubtitleSegment(text="Let's go for a walk", translation="我们走吧",
+                                            language="en", extra={"utt_id": 6}))
+            assert win.preview_partial.text() == "▸ Let's go for a walk"
+            assert win.preview_partial_tr.text() == "▸ 我们走吧"
+            assert win.overlay._partial_text == "Let's go for a walk"
+            assert win.overlay._partial_tr == "我们走吧"
+        finally:
+            win.shutdown_hotkeys(); win._closing = True
+            win.overlay.hide(); win.tray.hide()
+            try: win._level_timer.stop()
+            except Exception: pass
+            win.close(); store.close()
+    finally:
+        cfg.DATA_DIR, cfg.DB_PATH, cfg.SETTINGS_PATH = saved
+    app.processEvents()
+    print("prefix_split_ui_out_of_order: PASS")
+
+
 def test_ensure_stdio_none() -> None:
     """打包为无控制台（sys.stdout/stderr 为 None）时，ensure_stdio 兜底并可安全写流/建 tqdm。"""
     from livesub import config
@@ -858,6 +1096,8 @@ if __name__ == "__main__":
     test_translate_optimization()
     test_translation_engine_opus()
     test_segmenter_long_segment_grace_cut()
+    test_sentence_prefix_split()
+    test_prefix_split_ui_out_of_order()
     test_ensure_stdio_none()
     test_frozen_paths()
     print("test_units: PASS")

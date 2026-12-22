@@ -40,6 +40,11 @@ def main() -> int:
     # 双时间戳：segments.ts（系统时间）与 t_start（相对开始）
     assert all(s["ts"] is not None for s in segs), segs
     assert "|" in export_txt(segs) or True  # ts 存在时 txt 带系统时间
+    # 运行中清空历史：只清 segments、保留 session 行，后续同一 session 仍可落库（外键不失败）
+    store.clear_session_segments(sid)
+    assert store.get_segments(sid) == []
+    again = store.add_segment(sid, 9.0, 10.0, "system", "en", "After clear", "")
+    assert again > 0 and len(store.get_segments(sid)) == 1
     store.delete_session(sid)
     assert store.get_segments(sid) == []
     store.close()

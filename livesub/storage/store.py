@@ -153,6 +153,13 @@ class SubtitleStore:
             self._conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
             self._conn.commit()
 
+    def clear_session_segments(self, session_id: int) -> None:
+        """只清空该会话的字幕记录，保留会话行（运行中清空历史时用：
+        Pipeline 仍持有一个有效 session_id，避免后续 add_segment 触发外键失败）。"""
+        with self._lock:
+            self._conn.execute("DELETE FROM segments WHERE session_id=?", (session_id,))
+            self._conn.commit()
+
     def close(self) -> None:
         with self._lock:
             try:

@@ -20,6 +20,11 @@ class AsrResult:
     language: str
     language_probability: float
     duration: float
+    # 分段信息（相对本段音频起点，秒）：
+    # [(start, end, text, [(word_start, word_end, word_text), ...]), ...]
+    # 供实时管线在长句候选里定位“完整句子的句末音频时刻”，把已确认前缀
+    # 做音频级切分后作为 final 发出；为空时上层退化为不拆分。
+    segments: list[tuple[float, float, str, list[tuple[float, float, str]]]] | None = None
 
 
 def _download_snapshot(repo: str, model_dir, tracker=None) -> None:
@@ -236,23 +241,48 @@ class WhisperEngine:
         audio = np.ascontiguousarray(audio, dtype=np.float32)
         if audio.size == 0:
             return AsrResult("", language or "", 0.0, 0.0)
-        with self._lock:
-            segments, info = self._model.transcribe(
+        def _run(word_ts: bool):
+            return self._model.transcribe(
                 audio,
                 language=language,
                 beam_size=beam_size,
                 vad_filter=vad_filter,
+                # 词级时间戳用于准确回溯句末在音频中的位置（为什么需要：
+                # 候选长句里已经出现完整句子时，上层会把这段音频按句末时刻切成
+                # 前缀 final 和剩余候选，避免 final 时整段重识别再剥离前缀）
+                word_timestamps=word_ts,
                 condition_on_previous_text=False,
                 without_timestamps=False,
                 temperature=0.0,
                 no_speech_threshold=0.6,
                 compression_ratio_threshold=2.4,
             )
+
+        with self._lock:
+            try:
+                segments, info = _run(True)
+            except TypeError:
+                # 旧版 faster-whisper 可能不支持 word_timestamps 参数：退回无词级时间
+                segments, info = _run(False)
             parts = []
+            segs_out: list[tuple[float, float, str, list[tuple[float, float, str]]]] = []
+            dur = float(audio.size / 16000.0)
             for seg in segments:
                 t = (seg.text or "").strip()
-                if t:
-                    parts.append(t)
+                if not t:
+                    continue
+                st = self._clamp_ts(getattr(seg, "start", 0.0), 0.0, dur)
+                en = self._clamp_ts(getattr(seg, "end", 0.0), st, dur)
+                words: list[tuple[float, float, str]] = []
+                for w in (getattr(seg, "words", None) or []):
+                    wt = str(getattr(w, "word", "") or "").strip()
+                    if not wt:
+                        continue
+                    ws = self._clamp_ts(getattr(w, "start", 0.0), st, dur)
+                    we = self._clamp_ts(getattr(w, "end", 0.0), ws, dur)
+                    words.append((ws, we, wt))
+                parts.append(t)
+                segs_out.append((st, en, t, words))
             text = " ".join(parts).strip()
             # 清理 whisper 常见的重复标点/空白
             text = " ".join(text.split())
@@ -260,5 +290,16 @@ class WhisperEngine:
                 text=text,
                 language=getattr(info, "language", language) or (language or ""),
                 language_probability=float(getattr(info, "language_probability", 0.0) or 0.0),
-                duration=float(audio.size / 16000.0),
+                duration=dur,
+                segments=segs_out,
             )
+
+    @staticmethod
+    def _clamp_ts(value, lo: float, hi: float) -> float:
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            v = lo
+        if v != v:  # NaN
+            v = lo
+        return max(float(lo), min(float(hi), v))

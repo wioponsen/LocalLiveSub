@@ -39,3 +39,26 @@ class SubtitleSegment:
 def now() -> float:
     """单调时钟，用于分段计时（避免系统时间调整影响）。"""
     return time.monotonic()
+
+
+def strip_display_prefix(text: str, prefix: str) -> str:
+    """显示层兜底：当前候选文本若以已 final 的前缀开头，把前缀去掉只显示剩余部分。
+
+    用于 prefix final 到达时立即收掉候选里重复的前缀（音频已切分、下一版
+    partial 到达前的一小段过渡期）；匹配不上时原样返回，绝不截残。
+    """
+    t = (text or "").strip()
+    p = (prefix or "").strip()
+    if not t or not p:
+        return t
+    if t.startswith(p):
+        return t[len(p):].lstrip(" ,.;:!?，。；：！？")
+    # 容忍空白差异
+    tp = " ".join(t.split())
+    pp = " ".join(p.split())
+    if tp.startswith(pp):
+        return tp[len(pp):].lstrip(" ,.;:!?，。；：！？")
+    # 容忍大小写差异（Whisper partial/final 的大小写偶尔不一致）
+    if tp.lower().startswith(pp.lower()):
+        return tp[len(pp):].lstrip(" ,.;:!?，。；：！？")
+    return t

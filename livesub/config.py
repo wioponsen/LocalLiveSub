@@ -387,6 +387,16 @@ DEFAULT_SETTINGS: dict = {
     "max_segment_s": 25.0,           # 最长单句（超过则强制切句）
     "long_segment_grace_s": 12.0,    # 长句收尾：说话超过该时长后改用更短的静音阈值（0=关闭）
     "long_segment_silence_ms": 300,  # 长句收尾静音阈值：长句在自然短停顿处收尾，替代到 max_segment_s 硬切
+    # 候选长句的完整句前缀拆分（音频级切分：已确认的前缀先发 final，剩余音频继续候选）
+    "sentence_split_enabled": True,       # 是否启用候选长句的句界拆分（关闭=旧行为：整段等 VAD 收尾）
+    "sentence_split_min_audio_s": 1.8,    # 候选累计音频至少这么长才考虑拆分
+    "sentence_split_min_prefix_s": 0.6,   # 硬下限：前缀音频至少这么长（避免切出碎片）
+    "sentence_split_min_remain_s": 0.25,  # 句末之后至少还要有这么多剩余音频才切
+    "sentence_split_min_chars": 8,        # 单句完整句去标点后至少多少个字母/数字（太短的语气词不单独成句）
+    "sentence_split_target_s": 5.0,       # 前缀（完整句累计）达到该时长即可在最新句界切开（整句、长度适中）
+    "sentence_split_target_chars": 40,    # 或前缀实质字符数达到该值即可切开（中文按字、英文按字母数字）
+    "sentence_split_max_s": 12.0,         # 超过该时长且已有句界则强制在最新句界切（兜底）
+    "sentence_split_cooldown_s": 1.5,     # 每次拆分后，剩余候选至少再积累这么长音频才允许再拆
     "device": "auto",                # auto | cuda | cpu
     "beam_size": 3,                  # 最终结果 beam
     "overlay_font_size": 26,

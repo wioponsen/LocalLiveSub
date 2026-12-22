@@ -213,6 +213,42 @@ def main() -> int:
     assert en_lbl.font().pixelSize() > zh_lbl.font().pixelSize(), (en_lbl.font().pixelSize(), zh_lbl.font().pixelSize())
     o2.hide()
     print("8 English font size boost: PASS")
+    # ---- 9. prefix final（长句候选已确认的完整句前缀）：只追加历史，不清当前候选 ----
+    o.clear()
+    o.push_partial(SubtitleSegment(text="Hello everyone, welcome to today's meeting. The weather is",
+                                   translation="", language="en", source="system",
+                                   is_final=False, extra={"utt_id": 7}))
+    o.push_partial(SubtitleSegment(text="Hello everyone, welcome to today's meeting. The weather is",
+                                   translation="大家好，欢迎参加今天的会议。天气", language="en",
+                                   source="system", is_final=False, extra={"utt_id": 7}))
+    app.processEvents()
+    o.push_prefix_final(SubtitleSegment(text="Hello everyone, welcome to today's meeting.",
+                                        translation="", language="en", source="system",
+                                        is_final=True, seg_id=201,
+                                        extra={"utt_id": 7, "prefix_final": True, "audio_key": "1:7"}))
+    app.processEvents()
+    # 候选里刚确认的前缀立即收掉（只显示剩余部分），前缀已进入历史
+    assert o._partial_label.text() == "The weather is", repr(o._partial_label.text())
+    assert not o._partial_tr_label.isVisible(), "旧候选译文含前缀，等剩余部分的新译文"
+    assert any(h["source"] == "Hello everyone, welcome to today's meeting." for h in o._hist)
+    # 翻译回来时用 audio_key 对上（即使副本没有 seg_id）
+    o.update_final(SubtitleSegment(text="Hello everyone, welcome to today's meeting.",
+                                   translation="大家好，欢迎参加今天的会议。", language="en",
+                                   source="system", is_final=True, seg_id=0,
+                                   extra={"utt_id": 7, "prefix_final": True, "audio_key": "1:7"}))
+    app.processEvents()
+    h = next(h for h in o._hist if h["source"] == "Hello everyone, welcome to today's meeting.")
+    assert h["translation"] == "大家好，欢迎参加今天的会议。", h
+    assert o._partial_label.text() == "The weather is"
+    # 新的剩余候选 partial 正常更新（新 utt id）
+    o.push_partial(SubtitleSegment(text="The weather is really nice",
+                                   translation="", language="en", source="system",
+                                   is_final=False, extra={"utt_id": 8}))
+    app.processEvents()
+    assert o._partial_label.text() == "The weather is really nice"
+    print("9 prefix final keeps partial candidate: PASS")
+
+    o.close()
     print("test_overlay: PASS")
     return 0
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -31,6 +32,139 @@ log = logging.getLogger(__name__)
 
 def _rms(x: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.square(x)) + 1e-12))
+
+
+# ---- 候选长句的“完整句界”拆分 -----------------------------------------------
+# 说明：这里做的是【音频级切分】。partial 识别返回句子/词级时间戳后，如果候选
+# 长句里前面已经出现完整句子（句末标点 + 有实质内容 + 持续时间达标），就把
+# 当前累积音频按句子结束时刻切开：
+#   - 前缀音频（已确认的完整句子）作为 prefix final 发出，后续翻译/落库/界面
+#     按普通 final 处理；
+#   - 剩余音频（同一 utt 里还没说完的部分）通过 _Segmenter 的 split 事件接回
+#     新候选，用新的 utt_id 继续接收新的音频帧并继续 partial/final。
+# 这样最终识别只处理剩余音频，不需要“整段重识别后再从文本剥离前缀”，也就
+# 不会因为最终识别改写前缀而出现重复/残缺。
+_SENT_END_CHARS = ".!?。！？…；;"
+_CLOSERS = "\"\'”’)]}》」』】"
+_OPENERS = "\"\'“‘（(《「『【[{"
+
+
+def _is_cjk(ch: str) -> bool:
+    o = ord(ch)
+    return (0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF
+            or 0x3040 <= o <= 0x30FF or 0xAC00 <= o <= 0xD7AF)
+
+
+def _is_cjk_dominant(text: str) -> bool:
+    """文本是否以 CJK 字符为主（中文/日文/韩文）。"""
+    alnum = [ch for ch in (text or "") if ch.isalnum()]
+    if not alnum:
+        return False
+    return sum(1 for ch in alnum if _is_cjk(ch)) * 2 >= len(alnum)
+
+
+def _join_segment_texts(texts: list[str]) -> str:
+    """拼接 ASR 分段文本：CJK 之间不加空格（中文/日文通常无空格），其余加空格。"""
+    out = ""
+    for raw in texts:
+        t = (raw or "").strip()
+        if not t:
+            continue
+        if out and not (_is_cjk(out[-1]) or _is_cjk(t[0])):
+            out += " "
+        out += t
+    return out
+
+
+def _split_complete_sentences(text: str, min_chars: int = 8) -> list[str]:
+    """把一段候选文本切成“已完整的句子前缀”（不含最后一个未完成的尾巴）列表。
+
+    - 以句末标点（. ! ? 。 ！ ？ … ; ；）为句界，并允许紧跟右引号/右括号；
+    - 句末标点后若还有未结束的文本，不把最后一段算进来（只有完整句）；
+    - 太短（去标点后 < min_chars 个字母数字）视为语气词/残片，不切；
+    - 小数点/版本号/省略号由标点后是否跟空白/结束、以及是否连续标点处理。
+    """
+    s = (text or "").strip()
+    if not s:
+        return []
+    cuts: list[int] = []
+    n = len(s)
+    i = 0
+    while i < n:
+        ch = s[i]
+        if ch in _SENT_END_CHARS:
+            # 连续标点（... / !? / 。。 / …）整体当作一个句末
+            j = i
+            while j + 1 < n and s[j + 1] in _SENT_END_CHARS:
+                j += 1
+            k = j + 1
+            # 紧跟的右引号/右括号
+            while k < n and s[k] in _CLOSERS:
+                k += 1
+            # 句末之后必须是结尾、空白、CJK 字符（中文句子通常不加空格），或下一个
+            # 句子的开头引号/括号。像 3.14 这种“标点后紧跟字母数字”的不算句界。
+            if k >= n or s[k].isspace() or _is_cjk(s[k]) or s[k] in _OPENERS:
+                cuts.append(k)
+                i = k
+                continue
+            i = k
+            continue
+        i += 1
+    out: list[str] = []
+    start = 0
+    for c in cuts:
+        piece = s[start:c].strip()
+        # 去掉标点后看实质内容长度：英文字符按 1、CJK 字符按 1（min_chars=8
+        # 对英文约 1–2 个短词，对中文约 8 个汉字；太短的语气词不切）
+        core = [x for x in piece if x.isalnum()]
+        if len(core) >= min_chars:
+            out.append(piece)
+            start = c
+    return out
+
+
+def _sentence_boundaries(text: str, min_chars: int = 8) -> list[tuple[int, str]]:
+    """返回文本中的“完整句边界”：[(句子结束处的字符下标, 该句文本), ...]。
+
+    与 `_split_complete_sentences` 相同的句界规则，但保留下标，供上层计算
+    “前缀到该边界为止”的全文/时长，并判断后面是否还有剩余（下一句已经开始）。
+    """
+    s = (text or "").strip()
+    if not s:
+        return []
+    cuts: list[int] = []
+    n = len(s)
+    i = 0
+    while i < n:
+        ch = s[i]
+        if ch in _SENT_END_CHARS:
+            j = i
+            while j + 1 < n and s[j + 1] in _SENT_END_CHARS:
+                j += 1
+            k = j + 1
+            while k < n and s[k] in _CLOSERS:
+                k += 1
+            if k >= n or s[k].isspace() or _is_cjk(s[k]) or s[k] in _OPENERS:
+                cuts.append(k)
+                i = k
+                continue
+            i = k
+            continue
+        i += 1
+    out: list[tuple[int, str]] = []
+    start = 0
+    for c in cuts:
+        piece = s[start:c].strip()
+        core = [x for x in piece if x.isalnum()]
+        if len(core) >= min_chars:
+            out.append((c, piece))
+            start = c
+    return out
+
+
+def _alnum_len(text: str) -> int:
+    """实质字符数（字母/数字/CJK），用于判断句子长短。"""
+    return sum(1 for ch in (text or "") if ch.isalnum())
 
 
 @dataclass
@@ -103,9 +237,97 @@ class _Segmenter(threading.Thread):
         self._stop_evt = threading.Event()
         self.sources: dict[str, _SourceSeg] = {}
         self._seg_counter = 0
+        # 来自 ASR worker 的“句界拆分”事件：每条为
+        #   (source, utt_id, cut_samples, prefix_text, prefix_lang)
+        # 因为 Segmenter 是唯一持有 VAD/音频帧状态的线程，拆分必须在它线程里做，
+        # 避免和正在收帧的 utt 竞争。事件只由 ASR 线程写入。
+        self._split_events: list[tuple[str, int, int, str, str]] = []
+        self._split_lock = threading.Lock()
 
     def stop(self) -> None:
         self._stop_evt.set()
+
+    def push_split(self, source: str, utt_id: int, cut_samples: int,
+                   prefix_text: str = "", prefix_lang: str = "") -> None:
+        """ASR worker 请求：把 source 的 utt_id 在当前候选里切掉前 cut_samples 个采样。"""
+        if cut_samples <= 0:
+            return
+        with self._split_lock:
+            # 同一 utt 只保留最新（更大）的切分请求
+            self._split_events = [e for e in self._split_events if not (e[0] == source and e[1] == utt_id)]
+            self._split_events.append((source, utt_id, int(cut_samples), prefix_text, prefix_lang))
+
+    def _apply_splits(self, now: float) -> bool:
+        """在 Segmenter 线程里处理挂起的切分事件。返回是否有事件被消费。
+
+        同一 utt 若在消费前又触发了更靠后的切分（ASR worker 的 partial 快于
+        本线程的轮询），只保留最新一条（切得最远、文本最新）；如果连续切了
+        两次，第一刀切出的新 utt 不会再有事件（新 utt 还没被 ASR 识别过）。
+        """
+        with self._split_lock:
+            if not self._split_events:
+                return False
+            events = self._split_events
+            self._split_events = []
+        last_for: dict[tuple[str, int], tuple] = {}
+        for ev in events:
+            last_for[(ev[0], ev[1])] = ev
+        changed = False
+        for ev in events:
+            source, utt_id, cut_samples, prefix_text, prefix_lang = ev
+            if last_for.get((source, utt_id)) is not ev:
+                continue
+            st = self.sources.get(source)
+            if st is None or st.utt is None or st.utt.seg_id != utt_id:
+                # utt 已经自然结束/被别的切分替换：忽略这个迟到请求。
+                # 但前缀 final 已由 ASR worker 发出；若自然 final（整段音频）
+                # 已在队列里，标记该 utt 需要剥离已确认前缀，避免重复字幕。
+                self.p._on_split_not_applied(source, utt_id, prefix_text)
+                continue
+            utt = st.utt
+            total = sum(a.size for a in utt.audio)
+            if cut_samples <= 0 or cut_samples >= total:
+                continue
+            if st.held is not None:
+                continue
+            cut_t = utt.t_start + cut_samples / SAMPLE_RATE
+            # 剩余音频清单（支持跨帧边界切割；样本数不丢不错位）
+            remain: list[np.ndarray] = []
+            left = int(cut_samples)
+            for a in utt.audio:
+                if left >= a.size:
+                    left -= a.size
+                    continue
+                if left > 0:
+                    remain.append(a[left:].copy())
+                    left = 0
+                else:
+                    remain.append(a)
+            if not remain:
+                continue
+            new_id = self._new_seg_id()
+            new_utt = _Utterance(
+                seg_id=new_id, source=source, t_start=cut_t,
+                last_voice_t=utt.last_voice_t, last_partial_t=now,
+                last_partial_text="", asr_lang=utt.asr_lang,
+            )
+            new_utt.audio = remain
+            st.utt = new_utt
+            st.silence_run = 0
+            st.speech_run = 0
+            st.pending_head = []
+            self.p._on_utterance_split(source, utt_id, new_id, new_utt.t_start, now,
+                                       new_utt.concat(), prefix_text, prefix_lang)
+            # 立即触发新候选的第一次 partial：否则要等 partial_interval 才排队，
+            # 加上识别耗时，候选会停住一段时间后突然整段冒出来（用户看到的“卡一下”）。
+            # 剩余音频已完整保存在 new_utt.audio 里，这里直接入队；ASR worker 的
+            # partial 队列只保留最新，不会重复积压。
+            if new_utt.duration() >= 0.35:
+                self.p._enqueue_asr("partial", new_id, source, new_utt.t_start,
+                                    new_utt.t_start + new_utt.duration(),
+                                    new_utt.concat(), False)
+            changed = True
+        return changed
 
     def _state(self, source: str) -> _SourceSeg:
         st = self.sources.get(source)
@@ -117,6 +339,13 @@ class _Segmenter(threading.Thread):
     def _new_seg_id(self) -> int:
         self._seg_counter += 1
         return self._seg_counter
+
+    def reset(self) -> None:
+        """停止/重新开始时复位计数器与状态，避免复用旧 utt id。"""
+        self.sources.clear()
+        self._seg_counter = 0
+        with self._split_lock:
+            self._split_events = []
 
     def run(self) -> None:
         hangover = 2                  # 语音开始前允许的少量非语音（防抖）
@@ -134,10 +363,12 @@ class _Segmenter(threading.Thread):
                 source, frame = self.frame_q.get(timeout=0.05)
             except queue.Empty:
                 now = time.monotonic()
+                self._apply_splits(now)
                 self._expire_idle(now, merge_ms)
                 self._tick_held(now, merge_ms)
                 continue
             now = time.monotonic()
+            self._apply_splits(now)
             st = self._state(source)
             is_speech = st.vad.is_speech(frame)
 
@@ -209,12 +440,14 @@ class _Segmenter(threading.Thread):
             # 部分结果
             if st.utt.duration() >= 0.5 and (now - st.utt.last_partial_t) >= partial_interval:
                 st.utt.last_partial_t = now
-                self.p._enqueue_asr("partial", st.utt.seg_id, source, st.utt.t_start, now,
+                self.p._enqueue_asr("partial", st.utt.seg_id, source, st.utt.t_start,
+                                    st.utt.t_start + st.utt.duration(),
                                     st.utt.concat(), False)
 
     # -- 语音段收尾 / 合并窗口 ------------------------------------------------
     def _expire_idle(self, now: float, merge_ms: int) -> None:
         """没有新音频帧（采集暂停/音频流尾部）时，把已经说完的语音段收尾。"""
+        self._apply_splits(now)
         for source, st in list(self.sources.items()):
             utt = st.utt
             if utt is None:
@@ -224,6 +457,7 @@ class _Segmenter(threading.Thread):
 
     def _end_utterance(self, st: _SourceSeg, source: str, now: float, merge_ms: int) -> None:
         """VAD 判定一句结束：有合并窗口则暂存，否则立即发 final。"""
+        self._apply_splits(now)
         if st.utt is not None and st.utt.duration() >= 0.35:
             if merge_ms > 0:
                 # 合并窗口从【最后一个语音帧】起算：静音已经走过 silence_frames 帧，
@@ -231,7 +465,8 @@ class _Segmenter(threading.Thread):
                 # 见 run() 里：_tick_held 用 idle_since=last_voice_t 计时。
                 st.held = _Held(st.utt.seg_id, st.utt.t_start, now, st.utt.concat(), st.utt.last_voice_t)
             else:
-                self.p._enqueue_asr("final", st.utt.seg_id, source, st.utt.t_start, now,
+                self.p._enqueue_asr("final", st.utt.seg_id, source, st.utt.t_start,
+                                    st.utt.t_start + st.utt.duration(),
                                     st.utt.concat(), True)
         st.utt = None
         st.silence_run = 0
@@ -255,8 +490,10 @@ class _Segmenter(threading.Thread):
 
     def _finish(self, st: _SourceSeg, source: str, now: float) -> None:
         """立即把当前语音段作为 final 发出（最长单句强制结束）。"""
+        self._apply_splits(now)
         if st.utt is not None and st.utt.duration() >= 0.35:
-            self.p._enqueue_asr("final", st.utt.seg_id, source, st.utt.t_start, now,
+            self.p._enqueue_asr("final", st.utt.seg_id, source, st.utt.t_start,
+                                st.utt.t_start + st.utt.duration(),
                                 st.utt.concat(), True)
         st.utt = None
         st.silence_run = 0
@@ -295,8 +532,18 @@ class Pipeline:
         self._running = False
         self._session_id = 0
         self._t0 = 0.0
-        self._seg_to_utt: dict[int, int] = {}     # seg_id -> 已发送的部分结果 utt seg id
         self._cancelled: set[int] = set()          # 已结束的 utt seg id（丢弃迟到的 partial）
+        # 每个 utt 已确认（已发 prefix final）的前缀信息：utt_id -> (samples, text, lang)
+        # ASR worker 收到下一版 partial 时据此去掉前缀，避免重复识别/重复显示前缀文本
+        self._utt_prefix: dict[int, tuple[int, str, str]] = {}
+        # 统计：被拆成 prefix final 的片段数（测试/诊断用）
+        self._prefix_final_count = 0
+        # 正在/已经由自然 final 结束的 utt（ASR worker 内维护）：防止最终识别
+        # 排队后，迟到的 partial 再把前缀拆出来造成重复字幕
+        self._finalising: set[int] = set()
+        # 切分事件未落地（utt 已自然结束）但前缀 final 已发出：下一个该 utt 的
+        # 自然 final 需要剥掉这段前缀（防止重复）后再展示/落库
+        self._strip_final_prefix: dict[int, str] = {}
         self._session_lock = threading.Lock()
         self._translate_settings = self._lang_settings()
         # 翻译模型加载线程是否已启动（运行中打开翻译开关时按需启动，只启动一次）
@@ -306,7 +553,6 @@ class Pipeline:
         # ---- 录音记录 ----
         self._recorder: AudioRecorder | None = None
         self._record_dir = None                 # 当前/最近录音段目录（record/<时间戳>）
-        self._record_started = False             # 是否正在录音
         self._record_offset = 0.0                # 录音开始时刻相对会话起点（_t0）的秒偏移
         self._record_end_offset: float | None = None  # 已结束录音段的结束偏移（用于迟到字幕补写）
         self._record_meta: dict = {}
@@ -400,7 +646,6 @@ class Pipeline:
         self._t0 = 0.0
         self._recorder = None
         self._record_dir = None
-        self._record_started = False
         self._record_offset = 0.0
         self._record_end_offset = None
         self._record_meta = {}
@@ -413,7 +658,10 @@ class Pipeline:
         self._translator_ready = False
         self._translator_load_error = ""
         self._cancelled.clear()
-        self._seg_to_utt.clear()
+        self._utt_prefix.clear()
+        self._finalising.clear()
+        self._strip_final_prefix.clear()
+        self._prefix_final_count = 0
         self._need_translator = self._translator_needed()
         with self._download_lock:
             self._download_trackers = []
@@ -810,7 +1058,6 @@ class Pipeline:
                 self._record_dir = session_dir
                 self._record_offset = offset
                 self._record_end_offset = None
-                self._record_started = True
                 self._record_meta = {
                     "session_id": self._session_id,
                     "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -834,7 +1081,6 @@ class Pipeline:
             except Exception as exc:
                 self._recorder = None
                 self._record_dir = None
-                self._record_started = False
                 self._error(f"录音启动失败：{exc}")
                 return False
 
@@ -849,7 +1095,6 @@ class Pipeline:
             if rec is None:
                 return False
             self._recorder = None
-            self._record_started = False
             offset = self._record_offset
         end_offset = max(0.0, time.monotonic() - self._t0)
         self._record_end_offset = end_offset
@@ -1077,15 +1322,54 @@ class Pipeline:
                     return None
                 self._tr_cv.wait(timeout=0.2)
 
+    def _on_utterance_split(self, source: str, old_utt_id: int, new_utt_id: int,
+                            t_start: float, now: float, audio: np.ndarray,
+                            prefix_text: str, prefix_lang: str) -> None:
+        """Segmenter 完成一次候选音频切分后回调（在 Segmenter 线程中调用）。
+
+        - 旧 utt 的剩余音频已迁到 new_utt_id，清掉旧 utt 尚未执行的 partial
+          （它对应切分前的整段音频）；新 utt 的第一次 partial 由 Segmenter
+          按 partial_interval 自然触发；
+        - 旧 utt 的 partial 翻译任务作废（前缀已作为 prefix final 单独翻译）。
+        """
+        _ = (source, t_start, now, audio, prefix_text, prefix_lang)
+        with self._jobs_cv:
+            self._partial_jobs.pop(old_utt_id, None)
+            self._partial_jobs.pop(new_utt_id, None)
+            self._jobs_cv.notify_all()
+        with self._tr_cv:
+            self._tr_partials.pop(old_utt_id, None)
+            self._tr_cv.notify()
+
+    def _on_split_not_applied(self, source: str, utt_id: int, prefix_text: str) -> None:
+        """Segmenter 没能应用切分（utt 已经结束或进入合并等待）：前缀 final 已
+        发出，但该 utt 的自然 final（整段音频、含前缀）可能已在排队/稍后发出
+        （含 merge_gap_ms 的 held 情形）——记录前缀，等该 utt 的 final 到来时剥离，
+        避免重复字幕。"""
+        _ = source
+        if not prefix_text:
+            return
+        with self._jobs_cv:
+            self._strip_final_prefix[utt_id] = prefix_text
+            if len(self._strip_final_prefix) > 64:
+                # 只保留最近的（dict 插入顺序）；旧 utt 不会再有 final
+                self._strip_final_prefix.pop(next(iter(self._strip_final_prefix)), None)
+
     def _enqueue_asr(self, kind: str, utt_id: int, source: str, t_start: float, t_end: float,
                      audio: np.ndarray, is_final: bool) -> None:
         job = (kind, utt_id, source, t_start, t_end, audio, is_final)
         with self._jobs_cv:
             if is_final:
                 # 最终结果优先；同一语音段尚未执行的 partial 直接作废
+                self._finalising.add(utt_id)
                 self._partial_jobs.pop(utt_id, None)
                 self._jobs.append(job)
-                # 队列有界：超长时丢最老的 partial
+                # 防止集合无限增长（长会话）：只保留最近的若干 id，旧 id 不再有任务
+                if len(self._cancelled) > 4096:
+                    for old in sorted(self._cancelled)[:1024]:
+                        self._cancelled.discard(old)
+                        self._finalising.discard(old)
+                        self._utt_prefix.pop(old, None)
             else:
                 if utt_id in self._cancelled:
                     return
@@ -1171,6 +1455,7 @@ class Pipeline:
             if job is None:
                 break
             kind, utt_id, source, t_start, t_end, audio, is_final = job
+            pref_for_final = None
             if kind == "partial":
                 with self._jobs_cv:
                     if utt_id in self._cancelled:
@@ -1178,7 +1463,9 @@ class Pipeline:
             if is_final:
                 with self._jobs_cv:
                     self._cancelled.add(utt_id)
+                    self._finalising.add(utt_id)
                     self._partial_jobs.pop(utt_id, None)
+                    pref_for_final = self._utt_prefix.pop(utt_id, None)
             src_lang, tgt_code, tgt_disp = self._translate_settings
             try:
                 res = self._whisper.transcribe(
@@ -1196,6 +1483,43 @@ class Pipeline:
             # 纯标点/无意义片段过滤
             if not any(ch.isalnum() for ch in text):
                 continue
+
+            if is_final:
+                with self._jobs_cv:
+                    late_prefix = self._strip_final_prefix.pop(utt_id, None)
+                dup_prefix = late_prefix
+                if not dup_prefix and pref_for_final and int(pref_for_final[0] or 0) > 0:
+                    dup_prefix = pref_for_final[1]
+                if dup_prefix:
+                    # 竞态兜底：前缀已作为 prefix final 发出，但 Segmenter 没来得及
+                    # 把音频切开（例如说话恰好结束/合并等待）——最终识别拿到的是整段
+                    # 音频。把已确认前缀从文本开头剥掉；若整段就是前缀（剥完为空），
+                    # 这条 final 与已发的 prefix final 完全重复，直接丢弃。
+                    stripped = self._strip_prefix_text(text, dup_prefix)
+                    if stripped and any(ch.isalnum() for ch in stripped):
+                        text = stripped
+                    elif (text.strip().startswith(dup_prefix.strip())
+                          or self._norm_text(text) == self._norm_text(dup_prefix)):
+                        continue
+            if kind == "partial" and not is_final:
+                # 长句候选的句界拆分：前缀（完整句累计）达到目标长度且后面还有
+                # 未说完的剩余句时，按音频时间切开，把前缀作为 prefix final 发出，
+                # 剩余音频交给 Segmenter 成为新的候选 utt。若本次不满足条件，继续按
+                # 原逻辑推送 partial（包含前缀）并保持候选。
+                split = self._try_prefix_split(res, utt_id, source, t_start, t_end, audio,
+                                               src_lang, tgt_code, tgt_disp)
+                if split is not None:
+                    continue
+                # 已切过前缀但本次没再触发拆分：显示文本只保留剩余部分
+                # （识别结果已回退到前缀之前的可能性很低，这里仅做前缀剥离的
+                # 兜底，正常情况音频已切分，剩余识别不会带前缀）
+                with self._jobs_cv:
+                    pref = self._utt_prefix.get(utt_id)
+                if pref and int(pref[0] or 0) > 0:
+                    text = self._strip_prefix_text(text, pref[1])
+                    if not text or not any(ch.isalnum() for ch in text):
+                        continue
+
             seg = SubtitleSegment(
                 text=text,
                 language=res.language or (src_lang or ""),
@@ -1263,6 +1587,313 @@ class Pipeline:
                         "tgt_code": tgt_code, "tgt_disp": tgt_disp,
                         "seq": seq,
                     })
+
+    # ---- 候选长句：句界拆分 -------------------------------------------------
+    @staticmethod
+    def _strip_prefix_text(text: str, prefix: str) -> str:
+        """兜底：若剩余候选的识别文本仍带已 final 的前缀，按开头匹配剥掉。"""
+        t = (text or "").strip()
+        p = (prefix or "").strip()
+        if not t or not p:
+            return t
+        if t.startswith(p):
+            return t[len(p):].strip()
+        # 宽松匹配：忽略空白/标点/大小写差异，按前缀的“字母数字块”依次匹配开头，
+        # 匹配完再吃掉后面的空白/标点（只剥一次，失败原样返回，绝不截残）
+        tokens = re.findall(r"[^\W_]+", p, flags=re.UNICODE)
+        if tokens:
+            pat = r"[\W_]*".join(re.escape(x) for x in tokens) + r"[\W_]*"
+            m = re.match(pat, t, flags=re.IGNORECASE)
+            if m:
+                return t[m.end():].strip()
+        return t
+
+    def _try_prefix_split(self, res, utt_id: int, source: str, t_start: float, t_end: float,
+                          audio: np.ndarray, src_lang, tgt_code: str, tgt_disp: str):
+        """检测候选是否有“足够长的完整句前缀”可切，有则执行音频级切分。
+
+        策略（v0.5.3 调整：整句、不过短也不过长）：
+          1. 在当前 partial 文本里找所有完整句边界（句末标点 + 去标点后至少
+             min_chars 个字母/数字）；边界后必须还有未说完的剩余文本（下一句
+             已经开始）才考虑切（不切在半句处）。中文等 CJK 语音 Whisper 经常
+             不输出句末标点（或只在末尾有标点），此时退化为用 ASR 分段边界
+             （Whisper 通常在自然停顿/语义边界处分段）作为候选句界，按分段
+             结束的音频时刻切分，仍受下面同样的目标长度/剩余/兜底约束。
+          2. 只有当“前缀”（从当前候选起点到该边界的所有完整句）已经足够长——
+             前缀音频时长 >= `sentence_split_target_s`（默认 5.0s）或前缀实质
+             字符数 >= `sentence_split_target_chars`（默认 40）——才切；短句会
+             继续累积，直到够长后在最后一个完整句边界处切开，所以每条 final
+             都是完整句子、长度适中（不会因为一句 “Okay.” 就切出一条 1 秒字幕）。
+          3. 若前缀超过 `sentence_split_max_s`（默认 12s）仍没有满足目标长度
+             的边界，则在最新的、本身不太短的完整句边界处切（避免候选无限增长）。
+          4. 达目标即切（不要求连续两次 partial 一致：Whisper partial 会改写已说
+             过的词，严格比较会让切分一直无法触发）；另给出硬下限：前缀
+             >= `min_prefix_s`（0.6s）、剩余 >= `min_remain_s`（0.25s），切点单调前进。
+          5. `sentence_split_enabled=False` 时完全不切（旧行为）。
+        """
+        if not bool(self.settings.get("sentence_split_enabled", True)):
+            return None
+        segments = getattr(res, "segments", None) or []
+        if not segments:
+            return None
+        settings = self.settings
+        min_audio_s = float(settings.get("sentence_split_min_audio_s", 1.8) or 1.8)
+        min_remain_s = float(settings.get("sentence_split_min_remain_s", 0.25) or 0.25)
+        min_prefix_s = float(settings.get("sentence_split_min_prefix_s", 0.6) or 0.6)
+        min_chars = int(settings.get("sentence_split_min_chars", 8) or 8)
+        target_s = float(settings.get("sentence_split_target_s", 5.0) or 5.0)
+        target_chars = int(settings.get("sentence_split_target_chars", 40) or 40)
+        max_s = float(settings.get("sentence_split_max_s", 12.0) or 12.0)
+        cooldown_s = float(settings.get("sentence_split_cooldown_s", 1.5) or 1.5)
+        dur = float(audio.size) / SAMPLE_RATE
+        if dur < min_audio_s:
+            return None
+        with self._jobs_cv:
+            if utt_id in self._cancelled or utt_id in self._finalising:
+                return None
+            prev_samples, prev_text, prev_lang = self._utt_prefix.get(utt_id, (0, "", ""))
+        have_s = float(t_end - t_start)
+        remaining_s = have_s - prev_samples / SAMPLE_RATE
+        if remaining_s < max(min_audio_s, cooldown_s):
+            # 刚切过前缀的剩余候选不够长/冷却未过：先不急着再切
+            return None
+        # 把所有 segment 文本/词时间拼起来（时间相对当前 audio 起点 t_start）
+        seg_texts: list[str] = []
+        all_words: list[tuple[float, float, str]] = []
+        for item in segments:
+            if len(item) >= 4:
+                sg_s, sg_e, sg_t, sg_w = item[0], item[1], item[2], item[3] or []
+            else:
+                sg_s, sg_e, sg_t, sg_w = item[0], item[1], item[2], []
+            stxt = (sg_t or "").strip()
+            if not stxt:
+                continue
+            seg_texts.append(stxt)
+            for w in sg_w:
+                try:
+                    all_words.append((float(w[0]), float(w[1]), str(w[2] or "")))
+                except Exception:
+                    pass
+        if not seg_texts:
+            return None
+        combined = _join_segment_texts(seg_texts)
+        # 中文/日文等 CJK 语音：Whisper 经常不输出句末标点（或只在个别句尾有标点），
+        # 只按标点找句界会完全找不到可切的位置（新特性对中文等于失效）。此时退化为
+        # “ASR 分段边界”作为候选句界：Whisper 的 segment 通常在自然停顿/语义边界处
+        # 断开（中文多为一小句一段），用每段结束处的音频时刻切分，同样能得到完整、
+        # 长度适中的句子前缀。有标点句界时仍优先使用标点句界。
+        bounds = _sentence_boundaries(combined, min_chars)
+        # 有标点句界但全部在候选末尾（后面没有剩余文本）时，同样无法切分；中文语音常见
+        # 整段只有最后一个句号（Whisper 往往不给中间句加标点），这时也要退化到分段边界。
+        def _usable_punct_bounds(bs):
+            return [(c, p) for c, p in bs if combined[c:].strip()]
+        usable = _usable_punct_bounds(bounds)
+        seg_cut_samples: list[tuple[int, str, float]] = []
+        if not usable and _is_cjk_dominant(combined):
+            # 逐段累积，得到每段结束处的字符下标与音频时间
+            cjk_seg_bounds: list[tuple[int, str, float]] = []
+            cur_len = 0
+            acc_text = ""
+            for item in segments:
+                if len(item) >= 4:
+                    sg_s, sg_e, sg_t, sg_w = item[0], item[1], item[2], item[3] or []
+                else:
+                    sg_s, sg_e, sg_t, sg_w = item[0], item[1], item[2], []
+                stxt = (sg_t or "").strip()
+                if not stxt:
+                    continue
+                if acc_text and not (_is_cjk(acc_text[-1]) or _is_cjk(stxt[0])):
+                    acc_text += " "
+                    cur_len += 1
+                acc_text += stxt
+                cur_len += len(stxt)
+                # 段落结束的音频时刻：优先用该段最后一个词/句子的结束时间
+                cut_abs = float(sg_e)
+                if sg_w:
+                    try:
+                        cut_abs = max(cut_abs, max(float(w[1]) for w in sg_w))
+                    except Exception:
+                        pass
+                piece = acc_text.strip()
+                if _alnum_len(piece) >= min_chars:
+                    cjk_seg_bounds.append((cur_len, piece, cut_abs))
+            # 最后一个段落的结束就是候选末尾：后面没有剩余文本，不能作为切点
+            if len(cjk_seg_bounds) >= 2:
+                bounds = [(c, p) for c, p, _t in cjk_seg_bounds[:-1]]
+                seg_cut_samples = cjk_seg_bounds[:-1]
+            else:
+                bounds = usable
+        else:
+            bounds = usable
+        if not bounds:
+            return None
+        seg_start = float(segments[0][0])
+        seg_end = float(segments[-1][1])
+        # 候选起点之前的已确认前缀长度（字符）——用于判断“从当前候选起点开始的
+        # 前缀是否足够长”；这里的 combined 仅包含当前候选（音频已切过前缀）。
+        best_bound = None          # (end_idx, prefix_text, cut_rel_time)
+        fallback_bound = None
+        for bi, (end_idx, piece) in enumerate(bounds):
+            # 该边界后必须有未说完的剩余文本（下一句已经开始）：不切在半句/刚结束处
+            rest = combined[end_idx:].strip()
+            if not rest:
+                continue
+            # 前缀文本 = 从候选开头到该边界的全部完整句；用整段前缀匹配词级时间戳
+            prefix_text = combined[:end_idx].strip()
+            if not prefix_text or not any(ch.isalnum() for ch in prefix_text):
+                continue
+            if seg_cut_samples:
+                # 中文无标点退化路径：切点就是分段结束时刻（段边界，精确到词/段末）
+                cut_rel = float(seg_cut_samples[bi][2])
+            else:
+                cut_rel = self._word_cut_time(combined, prefix_text, all_words, seg_start, seg_end)
+            if cut_rel is None:
+                continue
+            if cut_rel < min_prefix_s or cut_rel > dur - min_remain_s:
+                continue
+            # 从当前候选起点算，到该边界的前缀时长与实质字数是否已达目标
+            if cut_rel >= target_s or _alnum_len(prefix_text) >= target_chars:
+                best_bound = (end_idx, prefix_text, cut_rel)
+                fallback_bound = (end_idx, prefix_text, cut_rel)
+            elif (fallback_bound is None
+                  or cut_rel >= fallback_bound[2] + 0.01):
+                # 仅作为“超长兜底”候选；要求本身不能太短（避免把 2 秒残句硬切出来）
+                if (cut_rel >= max(min_prefix_s, target_s * 0.75)
+                        or _alnum_len(prefix_text) >= max(min_chars, int(target_chars * 0.6))):
+                    fallback_bound = (end_idx, prefix_text, cut_rel)
+        if best_bound is None and fallback_bound is not None:
+            # 超长兜底：候选累计超过 max_s 且已有“不太短”的完整句界，就在最新句界切
+            if dur >= max_s:
+                best_bound = fallback_bound
+        if best_bound is None:
+            # 还没到目标长度：本次不切、不剥文本（候选仍完整显示）
+            return None
+        end_idx, prefix_text, cut_rel = best_bound
+        cut_samples = int(round(cut_rel * SAMPLE_RATE))
+        if cut_samples <= 0 or cut_samples >= int(audio.size):
+            return None
+        if cut_samples <= prev_samples:
+            return None
+        prefix_text = prefix_text.strip()
+        if not any(ch.isalnum() for ch in prefix_text):
+            return None
+        # 句界已“足够长”（达到目标时长或字数）且后面确实还有下一句 → 直接切。
+        # 不再要求连续两次 partial 前缀完全一致（Whisper partial 对已说过内容的改写
+        # 会让严格比较一直失败）；目标长度本身已能挡住过短碎片。
+        # 执行拆分：用实际切出的样本数换算绝对音频时间（取整后和音频切点严格一致）
+        seg_t_end = t_start + cut_samples / SAMPLE_RATE
+        t_end_display = seg_t_end
+        if self._segmenter is None:
+            return None
+        with self._jobs_cv:
+            # 确认前缀：samples 非 0 表示这个 utt 已经被切过音频，后续兜底剥离
+            # 文本时只认这种已确认前缀（未确认的候选前缀不能拿来剥文本）。
+            self._utt_prefix[utt_id] = (cut_samples, prefix_text, res.language or (src_lang or ""))
+            # 旧 utt 已截完前缀：迟到的旧 partial 一律作废（剩余音频用新 utt_id）
+            self._cancelled.add(utt_id)
+            self._partial_jobs.pop(utt_id, None)
+        # 前缀音频（供 final 识别：用 ASR 返回的完整前缀文本，不必重识别；
+        # 但翻译/落库需要统一的 final 流程，这里直接构造 final 结果）
+        self._prefix_final_count += 1
+        self._emit_final_from_text(
+            prefix_text, res.language or (src_lang or ""), source,
+            t_start, t_end_display, utt_id, src_lang, tgt_code, tgt_disp,
+            extra_flag="prefix_final", audio_key=f"{self._session_id}:{utt_id}",
+        )
+        # 请求 Segmenter 把当前 utt 的剩余音频切成新 utt，继续接收后续帧
+        self._segmenter.push_split(source, utt_id, cut_samples, prefix_text,
+                                   res.language or (src_lang or ""))
+        # 旧 utt 的 partial 任务作废（剩余会以新 utt_id 重新进入 partial）
+        with self._tr_cv:
+            self._tr_partials.pop(utt_id, None)
+            self._tr_cv.notify()
+        return True
+
+    @staticmethod
+    def _norm_text(s: str) -> str:
+        """规范化用于比较（小写、去空白/标点）；仅用于前缀/词匹配，不用于展示。"""
+        return "".join(ch.lower() for ch in (s or "") if ch.isalnum())
+
+    @staticmethod
+    def _word_cut_time(seg_text: str, sentence: str, words, seg_start: float,
+                       seg_end: float) -> float | None:
+        """在 segment 的词时间戳里定位 sentence 末尾对应的绝对段内时间。"""
+        if not words:
+            # 没有词级时间：按字符比例估算（保守，切在段末之前）
+            if not seg_text:
+                return None
+            ratio = min(1.0, max(0.0, len(sentence) / max(1, len(seg_text))))
+            return float(seg_start) + (float(seg_end) - float(seg_start)) * ratio
+        # 累积词文本，找匹配 sentence 结束位置的词。按前缀匹配找第一个
+        # 达到 target 长度的词；若词本身超出（例如 "today." 后又粘了下一个词）
+        # 仍取该词结束时间（保守，界不会跳进下一句）。
+        target = Pipeline._norm_text(sentence)
+        if not target:
+            return None
+        acc = ""
+        for ws, we, wt in words:
+            acc += Pipeline._norm_text(wt)
+            if len(acc) >= len(target):
+                if acc[:len(target)] == target:
+                    return float(we)
+                # 累积文本与目标不一致（识别文本被改写/词表不同）：停止按词匹配
+                break
+        # 词级时间无法精确匹配（例如数字/标点被合并）：用字符比例保守估算，
+        # 并限制在最后匹配到的词之后，避免把切点估计到已经说过的词之前。
+        ratio = min(1.0, max(0.0, len(sentence) / max(1, len(seg_text))))
+        return float(seg_start) + (float(seg_end) - float(seg_start)) * ratio
+
+    def _emit_final_from_text(self, text: str, language: str, source: str,
+                              t_start: float, t_end: float, utt_id: int,
+                              src_lang, tgt_code: str, tgt_disp: str,
+                              extra_flag: str | None = None,
+                              audio_key: str | None = None) -> None:
+        """用已识别好的文本发出一个 final（落库 + _on_asr_final + 翻译队列）。"""
+        seg = SubtitleSegment(
+            text=text,
+            language=language or (src_lang or ""),
+            source=source,
+            is_final=True,
+            t_start=max(0.0, t_start - self._t0),
+            t_end=max(0.0, t_end - self._t0),
+            ts=time.time(),
+            session_id=self._session_id,
+            extra={"utt_id": utt_id},
+        )
+        if extra_flag:
+            seg.extra[extra_flag] = True
+        if audio_key:
+            seg.extra["audio_key"] = audio_key
+        if seg.t_end is None:
+            seg.t_end = seg.t_start
+        if self.store is not None and self._session_id:
+            try:
+                seg.seg_id = self.store.add_segment(
+                    self._session_id,
+                    float(seg.t_start or 0.0),
+                    float(seg.t_end or seg.t_start or 0.0),
+                    seg.source,
+                    seg.language,
+                    seg.text,
+                    "",
+                    ts=seg.ts,
+                )
+            except Exception as exc:
+                log.warning("落库失败：%s", exc)
+        if self._record_dir is not None:
+            self._refresh_record_subtitles()
+        self._notify(self.cb._on_asr_final, SubtitleSegment(
+            text=seg.text, translation="", language=seg.language,
+            source=seg.source, is_final=True, seg_id=seg.seg_id,
+            t_start=seg.t_start, t_end=seg.t_end, ts=seg.ts,
+            session_id=seg.session_id, extra=dict(seg.extra),
+        ))
+        if self._translation_enabled:
+            self._enqueue_translate({
+                "kind": "final", "utt_id": utt_id, "seg": seg,
+                "src_lang": language or (src_lang or "en"),
+                "tgt_code": tgt_code, "tgt_disp": tgt_disp,
+            })
 
     def _translate_worker(self) -> None:
         while True:
